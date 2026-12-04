@@ -1,13 +1,14 @@
 name: Duskweaver
-version: '1.4.4'
+version: '1.4.7'
 main: com.iruixos.duskweaver.DuskweaverPlugin
 api-version: '26.3'
 author: iruixos
+softdepend: [VanillaPlusSuite]
 description: Weave time to your will. Customize daylight, darkness, and sleeping.
 commands:
   duskweaver:
-    description: Reload Duskweaver configuration.
-    usage: /duskweaver reload
+    description: Show world sleep status or reload Duskweaver configuration.
+    usage: /duskweaver <status|reload>
     aliases: [dw]
 permissions:
   duskweaver.reload:

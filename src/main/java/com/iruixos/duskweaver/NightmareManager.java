@@ -9,8 +9,6 @@ import org.joml.Quaternionf;
 import org.bukkit.attribute.Attribute;
 import org.bukkit.block.Block;
 import org.bukkit.block.data.Openable;
-import org.bukkit.configuration.ConfigurationSection;
-import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.enchantments.Enchantment;
 import org.bukkit.entity.*;
 import org.bukkit.event.EventHandler;
@@ -18,8 +16,6 @@ import org.bukkit.event.EventPriority;
 import org.bukkit.event.player.PlayerTeleportEvent;
 import org.bukkit.event.player.PlayerChangedWorldEvent;
 import org.bukkit.event.entity.EntityDamageByEntityEvent;
-import org.bukkit.event.entity.EntityDamageEvent;
-import org.bukkit.event.entity.EntityTargetLivingEntityEvent;
 import org.bukkit.event.Listener;
 import org.bukkit.event.entity.EntityDeathEvent;
 import org.bukkit.event.entity.EntityTargetEvent;
@@ -27,7 +23,7 @@ import org.bukkit.event.player.PlayerBedEnterEvent;
 import org.bukkit.event.player.PlayerBedLeaveEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.event.entity.PlayerDeathEvent;
-import org.bukkit.event.world.ChunkLoadEvent;
+import org.bukkit.event.world.EntitiesLoadEvent;
 import org.bukkit.inventory.EntityEquipment;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.NamespacedKey;
@@ -38,10 +34,7 @@ import org.bukkit.boss.BarColor;
 import org.bukkit.boss.BarStyle;
 import org.bukkit.boss.BossBar;
 
-import java.io.File;
 import java.io.IOException;
-import java.io.InputStreamReader;
-import java.nio.charset.StandardCharsets;
 import java.util.*;
 
 /** Optional Nightmare encounters; all entity and world operations run on the primary server thread. */
@@ -50,8 +43,8 @@ final class NightmareManager implements Listener {
     private final NamespacedKey mobKey;
     private final NamespacedKey beamKey;
     private final NamespacedKey ownerKey;
-    private final Map<UUID, Integer> stages = new HashMap<>();
-    private final Map<UUID, Long> cooldowns = new HashMap<>();
+    private final CooldownStore cooldowns;
+    private NightmareSettings settings;
     private final Map<UUID, Encounter> encounters = new HashMap<>();
     private final Map<UUID, BukkitTask> pending = new HashMap<>();
     private final Map<UUID, World> pendingWorlds = new HashMap<>();
@@ -60,7 +53,6 @@ final class NightmareManager implements Listener {
     private final Map<UUID, UUID> lastAttackers = new HashMap<>();
     private enum Outcome { VICTORY, DEFEAT, CANCELLED, TIMEOUT, ERROR }
     private void trace(String message) { if (debug) plugin.getLogger().info("[Nightmare debug] " + message); }
-    private final File progressFile;
     private BukkitTask maintenance;
     private boolean enabled;
     private double chance;
@@ -87,7 +79,6 @@ final class NightmareManager implements Listener {
         int tier;
         World world;
         boolean transitioning;
-        Location origin;
         Encounter(UUID mob, BossBar bar, long started, int tier, World world) {
             this.mob = mob; this.bar = bar; this.started = started; this.tier = tier; this.world = world;
         }
@@ -123,21 +114,28 @@ final class NightmareManager implements Listener {
     /** Easy and Peaceful disable the entire module, including world sleep locks. */
     private boolean nightmaresAllowed(World world) {
         Difficulty difficulty = world.getDifficulty();
-        return enabled && plugin.isManagedWorld(world)
+        return enabled && cooldowns.usable() && plugin.isManagedWorld(world)
                 && difficulty != Difficulty.EASY && difficulty != Difficulty.PEACEFUL;
     }
 
     private int rewardMultiplier(World world) {
-        String key = switch (world.getDifficulty()) {
-            case HARD -> "hard";
-            case NORMAL -> "normal";
-            default -> null;
+        return switch (world.getDifficulty()) {
+            case HARD -> settings.hardMultiplier();
+            case NORMAL -> settings.normalMultiplier();
+            default -> 0;
         };
-        if (key == null) return 0;
-        String path = "nightmares.rewards.difficulty-multipliers." + key;
-        if (!plugin.getConfig().getBoolean(path + ".enabled", true)) return 1;
-        return Math.max(0, Math.min(64, plugin.getConfig().getInt(path + ".multiplier",
-                world.getDifficulty() == Difficulty.HARD ? 2 : 1)));
+    }
+
+    String status(World world, Player viewer) {
+        String state = !enabled ? "Nightmares disabled" : !cooldowns.usable() ? "Nightmares paused (cooldown storage)"
+                : !nightmaresAllowed(world) ? "Nightmares unavailable at this difficulty" : "no active Nightmare";
+        for (Encounter value : encounters.values())
+            if (world.equals(value.world)) state = "Nightmare tier " + value.tier;
+        if (viewer != null) {
+            long remaining = Math.max(0, cooldowns.until(viewer.getUniqueId()) - System.currentTimeMillis());
+            state += " · your cooldown " + (remaining / 60000 + (remaining % 60000 == 0 ? 0 : 1)) + " min";
+        }
+        return state;
     }
 
     NightmareManager(DuskweaverPlugin plugin) {
@@ -145,8 +143,7 @@ final class NightmareManager implements Listener {
         mobKey = new NamespacedKey(plugin, "nightmare_mob");
         beamKey = new NamespacedKey(plugin, "nightmare_beam");
         ownerKey = new NamespacedKey(plugin, "nightmare_owner");
-        progressFile = new File(plugin.getDataFolder(), "nightmare-progress.yml");
-        load();
+        cooldowns = new CooldownStore(plugin.getDataFolder().toPath().resolve("nightmare-progress.yml"), plugin.getLogger());
         configure();
         recoverOrphans();
         Bukkit.getPluginManager().registerEvents(this, plugin);
@@ -159,36 +156,25 @@ final class NightmareManager implements Listener {
     private void recoverOrphans() {
         for (World world : Bukkit.getWorlds())
             for (Chunk chunk : world.getLoadedChunks())
-                removeOrphans(chunk);
+                if (chunk.isEntitiesLoaded()) for (Entity entity : chunk.getEntities()) checkOrphan(entity);
     }
 
-    private void removeOrphans(Chunk chunk) {
-        for (Entity entity : chunk.getEntities()) {
-            if (entity.getPersistentDataContainer().has(mobKey, PersistentDataType.INTEGER)
-                    || entity.getPersistentDataContainer().has(beamKey, PersistentDataType.BYTE)) {
-                entity.remove();
-                trace("Removed orphaned Nightmare entity " + entity.getUniqueId());
-            }
-        }
+    private void checkOrphan(Entity entity) {
+        var tags = entity.getPersistentDataContainer();
+        if (!tags.has(mobKey, PersistentDataType.INTEGER) && !tags.has(beamKey, PersistentDataType.BYTE)) return;
+        UUID id = entity.getUniqueId();
+        if (encounters.values().stream().noneMatch(e -> id.equals(e.mob)) && !beamDisplays.containsValue(id)) entity.remove();
     }
 
-    @EventHandler
-    public void onChunkLoad(ChunkLoadEvent event) {
-        // The active encounter entity must not be removed on an ordinary chunk load.
-        for (Entity entity : event.getChunk().getEntities()) {
-            boolean active = encounters.values().stream().anyMatch(e -> e.mob.equals(entity.getUniqueId()))
-                    || beamDisplays.containsValue(entity.getUniqueId());
-            if (!active && (entity.getPersistentDataContainer().has(mobKey, PersistentDataType.INTEGER)
-                    || entity.getPersistentDataContainer().has(beamKey, PersistentDataType.BYTE)))
-                entity.remove();
-        }
+    @EventHandler public void onEntitiesLoad(EntitiesLoadEvent event) {
+        for (Entity entity : event.getEntities()) checkOrphan(entity);
     }
 
     void configure() {
-        var cfg = plugin.getConfig();
+        var cfg = plugin.settings();
         enabled = cfg.getBoolean("nightmares.enabled", true);
         debug = cfg.getBoolean("nightmares.debug", false);
-        validateConfiguration();
+        settings = plugin.nightmareSettings();
         chance = Math.max(0, Math.min(100, cfg.getDouble("nightmares.spawn-chance-percent", 5)));
         cooldownMillis = Math.max(0L, cfg.getLong("nightmares.cooldown-minutes", 120)) * 60000L;
         timeoutSeconds = Math.max(10, cfg.getInt("nightmares.encounter-timeout-seconds", 300));
@@ -225,26 +211,6 @@ final class NightmareManager implements Listener {
         }
     }
 
-    private void validateConfiguration() {
-        var cfg = plugin.getConfig();
-        for (int tier = 1; tier <= 3; tier++) {
-            String path = "nightmares.tiers." + tier;
-            double hp = cfg.getDouble(path + ".health", 30);
-            if (!Double.isFinite(hp) || hp <= 0)
-                plugin.getLogger().warning("Invalid Nightmare tier " + tier + " health; use a positive finite number.");
-            String rewards = "nightmares.rewards.tiers." + tier;
-            ConfigurationSection table = cfg.getConfigurationSection(rewards);
-            if (table == null) continue;
-            for (String material : table.getKeys(false)) {
-                if (Material.matchMaterial(material) == null
-                        || table.getLong(material + ".weight", 0) <= 0
-                        || table.getLong(material + ".min", 1) < 1
-                        || table.getLong(material + ".max", 1) < table.getLong(material + ".min", 1))
-                    plugin.getLogger().warning("Invalid Nightmare reward entry: " + rewards + "." + material);
-            }
-        }
-    }
-
     private boolean isBed(Block block) {
         String type = block.getType().name();
         if (type.contains("STRAW") && type.contains("BED")) return strawBeds;
@@ -265,21 +231,24 @@ final class NightmareManager implements Listener {
             event.setCancelled(true);
             return;
         }
-        if (event.getBedEnterResult() != PlayerBedEnterEvent.BedEnterResult.OK) return;
+        if (event.isCancelled()) return;
         Player player = event.getPlayer();
         UUID id = player.getUniqueId();
         if (hasActiveNightmare(player.getWorld()) || encounters.containsKey(id)) return;
-        if (System.currentTimeMillis() < cooldowns.getOrDefault(id, 0L)) {
+        if (System.currentTimeMillis() < cooldowns.until(id)) {
             trace("Sleep ignored: cooldown active for " + player.getName());
             return;
         }
+        if (chance <= 0) return;
+        boolean selected = chance >= 100 || random.nextDouble() * 100 < chance;
+        if (!selected && !debug) return;
         Block bed = event.getBed();
         Location spawn = findUnsafeSpawn(bed);
         if (spawn == null) {
             trace("Sleep safe: no reachable dark spawn for " + player.getName());
             return;
         }
-        if (random.nextDouble() * 100 >= chance) {
+        if (!selected) {
             trace("Sleep unsafe, but Nightmare probability roll failed for " + player.getName());
             return;
         }
@@ -295,8 +264,8 @@ final class NightmareManager implements Listener {
                     || !nightmaresAllowed(player.getWorld())
                     || !player.getWorld().equals(originalWorld) || encounters.containsKey(id)
                     || hasActiveNightmare(originalWorld)
-                    || System.currentTimeMillis() < cooldowns.getOrDefault(id, 0L)
-                    || !bed.getType().name().endsWith("_BED") || !player.isSleeping()
+                    || System.currentTimeMillis() < cooldowns.until(id)
+                    || !isBed(bed) || !player.isSleeping()
                     || player.getLocation().distanceSquared(bed.getLocation()) > 16) {
                 trace("Pending Nightmare cancelled for " + player.getName());
                 return;
@@ -424,15 +393,6 @@ final class NightmareManager implements Listener {
         Block base = anchor.getBlock();
         // Keep monsters out of the player's own block; favor a nearby standing tile.
         // Larger monsters (spiders, ravagers, etc.) require a wider footprint.
-        double width = switch (type) {
-            case SPIDER, CAVE_SPIDER -> type == EntityType.SPIDER ? 1.4 : 0.7;
-            default -> 0.65;
-        };
-        double height = switch (type) {
-            case ENDERMAN -> 2.9;
-            case WITHER_SKELETON -> 2.4;
-            default -> 1.95;
-        };
         for (int distance = 2; distance <= 6; distance++) {
             List<int[]> offsets = new ArrayList<>();
             for (int dx = -distance; dx <= distance; dx++) {
@@ -445,7 +405,7 @@ final class NightmareManager implements Listener {
             for (int[] offset : offsets) {
                 for (int dy : new int[]{0, -1, 1}) {
                     Block feet = loadedBlock(world, base.getX() + offset[0], base.getY() + dy, base.getZ() + offset[1]);
-                    if (!canPlaceEncounterMob(feet, width, height)) continue;
+                    if (!canPlaceEncounterMob(feet, type)) continue;
                     Location result = feet.getLocation().add(0.5, 0, 0.5);
                     // Do not spawn on top of a roof: prefer the player's floor level.
                     if (Math.abs(result.getY() - anchor.getY()) > 1.5) continue;
@@ -456,7 +416,9 @@ final class NightmareManager implements Listener {
         return null;
     }
 
-    private boolean canPlaceEncounterMob(Block feet, double width, double height) {
+    private boolean canPlaceEncounterMob(Block feet, EntityType type) {
+        double width = type == EntityType.SPIDER ? 1.4 : type == EntityType.CAVE_SPIDER ? 0.7 : 0.65;
+        double height = type == EntityType.WITHER_SKELETON ? 2.4 : 1.95;
         if (feet == null) return false;
         World world = feet.getWorld();
         double half = width / 2.0;
@@ -480,31 +442,25 @@ final class NightmareManager implements Listener {
     }
 
     private void begin(Player player, Location spawn) {
-        UUID id = player.getUniqueId();
-        int tier = 1;
-        spawnWave(player, spawn, tier);
+        spawnWave(player, spawn, 1);
     }
 
-    private void spawnWave(Player player, Location spawn, int tier) {
+    private void spawnWave(Player player, Location fallback, int tier) {
         UUID id = player.getUniqueId();
-        EntityType type = chooseMonster(tier);
-        Location preferred = findEncounterSpawn(player, type);
-        if (preferred != null) {
-            spawn = preferred;
-            trace("Tier " + tier + " placed near player at " + spawn.getBlockX() + "," + spawn.getBlockY() + "," + spawn.getBlockZ());
-        } else {
-            trace("Tier " + tier + " has no nearby valid placement; using prior accessible spawn");
+        NightmareSettings.Tier definition = settings.tier(tier);
+        List<EntityType> choices = new ArrayList<>(definition.monsters());
+        Collections.shuffle(choices, random);
+        EntityType type = null;
+        Location spawn = null;
+        for (EntityType choice : choices) {
+            spawn = findEncounterSpawn(player, choice);
+            if (spawn == null && fallback != null && canPlaceEncounterMob(fallback.getBlock(), choice)) spawn = fallback;
+            if (spawn != null) { type = choice; break; }
         }
-        if (!validateSpawn(spawn)) {
-            Encounter previous = encounters.get(id);
-            if (previous != null && previous.origin != null) {
-                spawn = findUnsafeSpawn(previous.origin.getBlock());
-            }
-            if (!validateSpawn(spawn)) {
-                trace("No valid spawn for tier " + tier + " owner " + id);
-                failSpawn(player);
-                return;
-            }
+        if (spawn == null) {
+            trace("No collision-free spawn for tier " + tier + " owner " + id);
+            failSpawn(player);
+            return;
         }
         LivingEntity mob;
         try {
@@ -520,86 +476,88 @@ final class NightmareManager implements Listener {
             failSpawn(player);
             return;
         }
-        // Visual and audio only: no TNT, explosions, entity damage, knockback or block changes.
-        if (spawnExplosionEnabled) {
-            Location effectAt = mob.getLocation().clone().add(0, mob.getHeight() * 0.5, 0);
-            effectAt.getWorld().spawnParticle(Particle.EXPLOSION_EMITTER, effectAt, 1);
-            effectAt.getWorld().playSound(effectAt, Sound.ENTITY_GENERIC_EXPLODE, 0.8f, 1.0f);
-        }
-        mob.getPersistentDataContainer().set(mobKey, PersistentDataType.INTEGER, tier);
-        mob.getPersistentDataContainer().set(ownerKey, PersistentDataType.STRING, id.toString());
-        double hp = plugin.getConfig().getDouble("nightmares.tiers." + tier + ".health", tier == 1 ? 30 : tier == 2 ? 50 : 60);
-        if (mob.getAttribute(Attribute.MAX_HEALTH) != null) {
-            mob.getAttribute(Attribute.MAX_HEALTH).setBaseValue(Math.max(1, hp));
-            mob.setHealth(Math.max(1, hp));
-        }
-        if (tier >= 2 && mob instanceof Mob m) {
-            EntityEquipment eq = m.getEquipment();
-            String prefix = tier == 2 ? "IRON" : "DIAMOND";
-            int protection = plugin.getConfig().getInt(
-                    "nightmares.tiers." + tier + ".protection-level", tier == 2 ? 1 : 2);
-            int thorns = plugin.getConfig().getInt(
-                    "nightmares.tiers." + tier + ".thorns-level", tier == 3 ? 1 : 0);
-            if (eq != null) {
-                eq.setHelmet(armorPiece(Material.valueOf(prefix + "_HELMET"), protection, thorns));
-                eq.setChestplate(armorPiece(Material.valueOf(prefix + "_CHESTPLATE"), protection, thorns));
-                eq.setLeggings(armorPiece(Material.valueOf(prefix + "_LEGGINGS"), protection, thorns));
-                eq.setBoots(armorPiece(Material.valueOf(prefix + "_BOOTS"), protection, thorns));
-                if (tier == 3 && type == EntityType.HUSK) {
-                    eq.setItemInMainHand(new ItemStack(Material.NETHERITE_SWORD));
-                    eq.setItemInMainHandDropChance(0.0f);
-                }
-                eq.setHelmetDropChance(0); eq.setChestplateDropChance(0);
-                eq.setLeggingsDropChance(0); eq.setBootsDropChance(0);
-            }
-        }
-        if (mob instanceof Mob m) m.setTarget(player);
         BossBar bar = null;
-        if (tier <= 2) {
-            String name = plugin.getConfig().getString("nightmares.tiers." + tier + ".display-name", "Nightmare Shadow");
-            mob.customName(Component.text(name == null || name.isBlank() ? "Nightmare Shadow" : name, NamedTextColor.DARK_PURPLE));
-            mob.setCustomNameVisible(true);
-        }
-        if (tier == 3) {
-            // Administrators can replace either pool independently. Empty lists fall back
-            // to a safe generic entry, avoiding nextInt(0) and preserving boss-bar creation.
-            List<String> names = plugin.getConfig().getStringList("nightmares.tiers.3.names").stream()
-                    .map(String::trim).filter(value -> !value.isEmpty()).toList();
-            List<String> titles = plugin.getConfig().getStringList("nightmares.tiers.3.titles").stream()
-                    .map(String::trim).filter(value -> !value.isEmpty()).toList();
-            if (names.isEmpty()) names = List.of("Nightmare Horror");
-            if (titles.isEmpty()) titles = List.of("the Nameless");
-            String name = names.get(random.nextInt(names.size())) + ", "
-                    + titles.get(random.nextInt(titles.size()));
-            mob.customName(Component.text(name, NamedTextColor.DARK_PURPLE));
-            mob.setCustomNameVisible(true);
-            if (plugin.getConfig().getBoolean("nightmares.tiers.3.boss-bar.enabled", true)) {
-                bar = Bukkit.createBossBar(name, BarColor.PURPLE, BarStyle.SOLID);
-                bar.addPlayer(player);
+        BossBar initialCountdownBar = null;
+        try {
+            // Visual and audio only: no TNT, explosions, entity damage, knockback or block changes.
+            if (spawnExplosionEnabled) {
+                Location effectAt = mob.getLocation().clone().add(0, mob.getHeight() * 0.5, 0);
+                effectAt.getWorld().spawnParticle(Particle.EXPLOSION_EMITTER, effectAt, 1);
+                effectAt.getWorld().playSound(effectAt, Sound.ENTITY_GENERIC_EXPLODE, 0.8f, 1.0f);
             }
-        }
-        removeBeam(id);
-        Encounter encounter = encounters.get(id);
-        if (encounter != null) lastAttackers.remove(encounter.mob);
-        if (encounter == null) {
-            Encounter created = new Encounter(mob.getUniqueId(), bar, System.currentTimeMillis(), tier, player.getWorld());
-            created.origin = spawn.clone();
-            if (countdownBossbarEnabled) {
-                created.countdownBar = createCountdownBar(player);
-                updateCountdownBar(created, System.currentTimeMillis());
+            mob.getPersistentDataContainer().set(mobKey, PersistentDataType.INTEGER, tier);
+            mob.getPersistentDataContainer().set(ownerKey, PersistentDataType.STRING, id.toString());
+            double hp = definition.health();
+            var attribute = mob.getAttribute(Attribute.MAX_HEALTH);
+            if (attribute != null) {
+                attribute.setBaseValue(hp);
+                mob.setHealth(Math.min(hp, attribute.getValue()));
             }
-            encounters.put(id, created);
-            // Start the persistent cooldown only after the first monster has spawned.
-            // Disconnects, deaths, timeouts, errors and restarts cannot reset it.
-            cooldowns.put(id, created.started() + cooldownMillis);
-            save();
-        } else {
-            if (encounter.bar != null) encounter.bar.removeAll();
-            encounter.mob = mob.getUniqueId();
-            encounter.bar = bar;
-            encounter.tier = tier;
-            // Timeout is measured across the entire encounter, not per wave.
-            encounter.transitioning = false;
+            if (mob instanceof Mob m) {
+                EntityEquipment eq = m.getEquipment();
+                if (eq != null) {
+                    List<Material> armor = definition.armor();
+                    if (!armor.isEmpty()) {
+                        eq.setHelmet(armorPiece(armor.get(0), definition.protection(), definition.thorns()));
+                        eq.setChestplate(armorPiece(armor.get(1), definition.protection(), definition.thorns()));
+                        eq.setLeggings(armorPiece(armor.get(2), definition.protection(), definition.thorns()));
+                        eq.setBoots(armorPiece(armor.get(3), definition.protection(), definition.thorns()));
+                        eq.setHelmetDropChance(0); eq.setChestplateDropChance(0);
+                        eq.setLeggingsDropChance(0); eq.setBootsDropChance(0);
+                    }
+                    if (tier == 3 && type == EntityType.HUSK) {
+                        eq.setItemInMainHand(new ItemStack(Material.NETHERITE_SWORD));
+                        eq.setItemInMainHandDropChance(0.0f);
+                    }
+                }
+            }
+            if (mob instanceof Mob m) m.setTarget(player);
+            if (tier <= 2) {
+                String name = definition.displayName();
+                mob.customName(Component.text(name == null || name.isBlank() ? "Nightmare Shadow" : name, NamedTextColor.DARK_PURPLE));
+                mob.setCustomNameVisible(true);
+            }
+            if (tier == 3) {
+                // Administrators can replace either pool independently. Empty lists fall back
+                // to a safe generic entry, avoiding nextInt(0) and preserving boss-bar creation.
+                List<String> names = definition.names();
+                List<String> titles = definition.titles();
+                String name = names.get(random.nextInt(names.size())) + ", "
+                        + titles.get(random.nextInt(titles.size()));
+                mob.customName(Component.text(name, NamedTextColor.DARK_PURPLE));
+                mob.setCustomNameVisible(true);
+                if (definition.bossBar()) {
+                    bar = Bukkit.createBossBar(name, BarColor.PURPLE, BarStyle.SOLID);
+                    bar.addPlayer(player);
+                }
+            }
+            removeBeam(id);
+            Encounter encounter = encounters.get(id);
+            if (encounter != null) lastAttackers.remove(encounter.mob);
+            if (encounter == null) {
+                Encounter created = new Encounter(mob.getUniqueId(), bar, System.currentTimeMillis(), tier, player.getWorld());
+                if (countdownBossbarEnabled) {
+                    initialCountdownBar = createCountdownBar(player);
+                    created.countdownBar = initialCountdownBar;
+                    updateCountdownBar(created, System.currentTimeMillis());
+                }
+                cooldowns.record(id, Math.addExact(created.started(), cooldownMillis));
+                encounters.put(id, created);
+            } else {
+                if (encounter.bar != null) encounter.bar.removeAll();
+                encounter.mob = mob.getUniqueId();
+                encounter.bar = bar;
+                encounter.tier = tier;
+                // Timeout is measured across the entire encounter, not per wave.
+                encounter.transitioning = false;
+            }
+        } catch (IOException | RuntimeException ex) {
+            mob.remove();
+            if (bar != null) bar.removeAll();
+            if (initialCountdownBar != null) initialCountdownBar.removeAll();
+            plugin.getLogger().warning("Nightmare setup failed: " + ex.getMessage());
+            failSpawn(player);
+            return;
         }
         // Wake the player after the sleep transition, before the countdown can complete.
         if (player.isSleeping()) player.wakeup(false);
@@ -629,29 +587,59 @@ final class NightmareManager implements Listener {
     private ItemStack armorPiece(Material material, int protection, int thorns) {
         ItemStack item = new ItemStack(material);
         if (protection > 0) item.addUnsafeEnchantment(Enchantment.PROTECTION, protection);
-        if (thorns > 0) item.addEnchantment(Enchantment.THORNS, thorns);
+        if (thorns > 0) item.addUnsafeEnchantment(Enchantment.THORNS, thorns);
         return item;
     }
 
-    @EventHandler
+    /** A conversion replaces the entity UUID that owns the current wave. */
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onTransform(org.bukkit.event.entity.EntityTransformEvent event) {
+        if (event.getEntity().getPersistentDataContainer().has(mobKey, PersistentDataType.INTEGER))
+            event.setCancelled(true);
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void suppressDrops(EntityDeathEvent event) {
+        if (event.getEntity().getPersistentDataContainer().has(mobKey, PersistentDataType.INTEGER)) {
+            event.getDrops().clear();
+            event.setDroppedExp(0);
+        }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onDeath(EntityDeathEvent event) {
+        if (event.isCancelled()) return;
         LivingEntity mob = event.getEntity();
         Integer tier = mob.getPersistentDataContainer().get(mobKey, PersistentDataType.INTEGER);
         String owner = mob.getPersistentDataContainer().get(ownerKey, PersistentDataType.STRING);
         if (tier == null || owner == null) return;
         UUID id;
         try { id = UUID.fromString(owner); } catch (IllegalArgumentException ex) { return; }
-        event.getDrops().clear(); // Prevent farming Nightmare equipment or normal drops.
-        event.setDroppedExp(0);
         Encounter encounter = encounters.get(id);
-        if (encounter == null || !encounter.mob().equals(mob.getUniqueId())) return;
+        if (encounter == null || encounter.transitioning || !encounter.mob.equals(mob.getUniqueId())) return;
+        encounter.transitioning = true;
         Player killer = mob.getKiller();
-        UUID last = lastAttackers.remove(mob.getUniqueId());
-        boolean success = (killer != null && killer.getUniqueId().equals(id))
-                || id.equals(last);
+        UUID last = lastAttackers.get(mob.getUniqueId());
+        boolean success = (killer != null && killer.getUniqueId().equals(id)) || id.equals(last);
+        Location at = mob.getLocation().clone();
+        Bukkit.getScheduler().runTask(plugin, () -> {
+            if (encounters.get(id) != encounter || !encounter.mob.equals(mob.getUniqueId())) return;
+            if (event.isCancelled() || mob.isValid() && !mob.isDead()) {
+                encounter.transitioning = false;
+                return;
+            }
+            try { resolveDeath(id, tier, at, success); }
+            catch (RuntimeException ex) {
+                plugin.getLogger().severe("Nightmare settlement failed: " + ex.getMessage());
+                finish(id, true, Outcome.ERROR);
+            }
+        });
+    }
+
+    private void resolveDeath(UUID id, int tier, Location at, boolean success) {
         Player recipient = Bukkit.getPlayer(id);
         if (success) {
-            if (recipient != null) award(recipient, tier, mob.getLocation());
+            if (recipient != null) award(recipient, tier, at);
             if (tier == 3) {
                 if (recipient != null) recipient.sendMessage(prefix().append(Component.text(
                         "You've awakened from the Nightmare!", NamedTextColor.LIGHT_PURPLE)));
@@ -665,29 +653,20 @@ final class NightmareManager implements Listener {
                 if (recipient != null) recipient.playSound(recipient.getLocation(), Sound.UI_TOAST_CHALLENGE_COMPLETE, 1.0f, 1.0f);
             }
             if (tier < 3) {
-                // Keep the encounter registered (and sleep locked) between waves.
-                // Spawn next wave on the next tick, after the death event completes.
-                // Maintain the world's sleep lock while the next stage is being prepared.
-                encounter.transitioning = true;
-                Location nextSpawn = mob.getLocation().clone();
-                Bukkit.getScheduler().runTask(plugin, () -> {
-                    Encounter active = encounters.get(id);
-                    if (active == null || !active.mob.equals(mob.getUniqueId())) return;
-                    Player ownerPlayer = Bukkit.getPlayer(id);
-                    if (ownerPlayer == null || !ownerPlayer.isValid()) {
-                        finish(id, false, Outcome.CANCELLED); return;
-                    }
-                    spawnWave(ownerPlayer, nextSpawn, tier + 1);
-                });
+                if (recipient == null || !recipient.isValid() || recipient.isDead()) {
+                    finish(id, false, Outcome.CANCELLED);
+                } else {
+                    spawnWave(recipient, at, tier + 1);
+                }
                 return;
             }
         }
         finish(id, false, success && tier == 3 ? Outcome.VICTORY : Outcome.DEFEAT);
     }
 
-    @EventHandler(ignoreCancelled = true)
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onNightmareDamage(EntityDamageByEntityEvent event) {
-        if (!(event.getEntity() instanceof LivingEntity mob)
+        if (event.isCancelled() || event.getFinalDamage() <= 0 || !(event.getEntity() instanceof LivingEntity mob)
                 || !mob.getPersistentDataContainer().has(mobKey, PersistentDataType.INTEGER)) return;
         Entity attacker = event.getDamager();
         if (attacker instanceof Projectile projectile && projectile.getShooter() instanceof Entity shooter)
@@ -699,75 +678,24 @@ final class NightmareManager implements Listener {
     }
 
     private void award(Player player, int tier, Location at) {
-        if (!plugin.getConfig().getBoolean("nightmares.rewards.enabled", true)) {
-            plugin.getLogger().info("Nightmare rewards disabled by configuration for " + player.getName());
-            return;
-        }
+        if (!settings.rewardsEnabled()) return;
         int multiplier = rewardMultiplier(at.getWorld());
-        if (multiplier <= 0) {
-            plugin.getLogger().warning("Nightmare rewards skipped: difficulty multiplier is 0 for " + at.getWorld().getName());
-            return;
-        }
-        String tablePath = "nightmares.rewards.tiers." + tier;
-        ConfigurationSection table = plugin.getConfig().getConfigurationSection(tablePath);
-        if (table == null || table.getKeys(false).isEmpty()) {
-            // Existing installations may have a pre-rewards config.yml; use the bundled
-            // loot table instead of silently awarding nothing.
-            try (var stream = plugin.getResource("config.yml")) {
-                if (stream != null) {
-                    YamlConfiguration defaults = YamlConfiguration.loadConfiguration(
-                            new InputStreamReader(stream, StandardCharsets.UTF_8));
-                    table = defaults.getConfigurationSection(tablePath);
-                }
-            } catch (IOException ex) {
-                plugin.getLogger().warning("Unable to load bundled Nightmare rewards: " + ex.getMessage());
-            }
-            plugin.getLogger().warning("Nightmare reward table " + tablePath
-                    + " missing or empty in active config; using bundled defaults.");
-        }
-        if (table == null) {
-            plugin.getLogger().severe("Nightmare rewards unavailable: missing " + tablePath);
-            player.sendMessage(prefix().append(Component.text(
-                    "Nightmare rewards could not be loaded; please contact an administrator.", NamedTextColor.RED)));
-            return;
-        }
-        // Weighted selection without replacement: each material can be awarded at most once.
-        Map<String, Integer> available = new LinkedHashMap<>();
-        for (String key : table.getKeys(false)) {
-            if (Material.matchMaterial(key) == null) continue;
-            int weight = Math.max(0, table.getInt(key + ".weight", 0));
-            if (weight > 0) available.put(key, weight);
-        }
-        int requested = Math.max(0, plugin.getConfig().getInt(
-                "nightmares.rewards.rolls-per-tier." + tier, tier));
-        if (available.isEmpty()) {
-            plugin.getLogger().warning("Nightmare reward table " + tablePath
-                    + " has no valid weighted items. Check material names and weights.");
-            player.sendMessage(prefix().append(Component.text(
-                    "Nightmare rewards are misconfigured; please contact an administrator.", NamedTextColor.RED)));
-            return;
-        }
-        if (requested == 0) {
-            plugin.getLogger().warning("Nightmare reward rolls set to zero for tier " + tier);
-        }
-        for (int n = 0; n < requested && !available.isEmpty(); n++) {
-            long total = available.values().stream().mapToLong(Integer::longValue).sum();
-            if (total <= 0) break;
+        if (multiplier <= 0) return;
+        NightmareSettings.Tier definition = settings.tier(tier);
+        List<NightmareSettings.Reward> available = new ArrayList<>(definition.rewards());
+        int count = Math.min(available.size(), definition.rolls());
+        for (int n = 0; n < count; n++) {
+            long total = available.stream().mapToLong(NightmareSettings.Reward::weight).sum();
             long roll = random.nextLong(total);
-            String selected = null;
-            for (var entry : available.entrySet()) {
-                roll -= entry.getValue();
-                if (roll < 0) { selected = entry.getKey(); break; }
+            int selected = 0;
+            while (roll >= available.get(selected).weight()) {
+                roll -= available.get(selected).weight();
+                selected++;
             }
-            if (selected == null) break;
-            available.remove(selected);
-            int min = Math.max(1, table.getInt(selected + ".min", 1));
-            int max = Math.max(min, table.getInt(selected + ".max", min));
-            int amount = min + random.nextInt(Math.min(10000, max - min + 1));
-            // Existing reward quantity behaviour is unchanged in this reliability release.
-            amount = (int) Math.min(100000L, (long) amount * multiplier);
+            var reward = available.remove(selected);
+            Material material = reward.material();
+            int amount = (int) Math.min(100000L, (long) (reward.min() + random.nextInt(reward.max() - reward.min() + 1)) * multiplier);
             int awarded = amount;
-            Material material = Material.matchMaterial(selected);
             while (amount > 0) {
                 int stack = Math.min(amount, material.getMaxStackSize());
                 // Deliver to inventory first; drop only portions that do not fit.
@@ -779,7 +707,7 @@ final class NightmareManager implements Listener {
                 amount -= stack;
             }
             player.sendMessage(prefix().append(Component.text(
-                    "Nightmare reward: " + selected + " x" + awarded, NamedTextColor.GOLD)));
+                    "Nightmare reward: " + material + " x" + awarded, NamedTextColor.GOLD)));
         }
     }
 
@@ -837,44 +765,18 @@ final class NightmareManager implements Listener {
         for (UUID owner : new HashSet<>(beamDisplays.keySet())) removeBeam(owner);
     }
 
-    /** Reject non-hostile and unsupported entity types, with a safe default per tier. */
-    private static final Set<EntityType> SUPPORTED_MONSTERS = EnumSet.of(
-            EntityType.ZOMBIE, EntityType.SKELETON, EntityType.SPIDER,
-            EntityType.HUSK, EntityType.WITHER_SKELETON, EntityType.STRAY,
-            EntityType.BOGGED, EntityType.DROWNED, EntityType.CAVE_SPIDER,
-            EntityType.ZOMBIE_VILLAGER);
-
-    private EntityType chooseMonster(int tier) {
-        String path = "nightmares.tiers." + tier + ".monsters";
-        List<String> configured = plugin.getConfig().getStringList(path);
-        if (configured.isEmpty()) configured = tier == 1
-                ? List.of("ZOMBIE", "SKELETON", "SPIDER")
-                : tier == 2 ? List.of("ZOMBIE", "SKELETON") : List.of("WITHER_SKELETON", "HUSK");
-        List<EntityType> allowed = new ArrayList<>();
-        for (String value : configured) {
-            try {
-                EntityType type = EntityType.valueOf(value.trim().toUpperCase(Locale.ROOT));
-                Class<? extends Entity> entityClass = type.getEntityClass();
-                if (SUPPORTED_MONSTERS.contains(type) && type.isSpawnable()
-                        && entityClass != null && Monster.class.isAssignableFrom(entityClass)) {
-                    allowed.add(type);
-                } else plugin.getLogger().warning("Invalid Nightmare monster for tier " + tier + ": " + value);
-            } catch (IllegalArgumentException ex) {
-                plugin.getLogger().warning("Unknown Nightmare monster for tier " + tier + ": " + value);
-            }
-        }
-        if (allowed.isEmpty()) {
-            plugin.getLogger().warning("No valid monsters configured for Nightmare tier " + tier + "; using ZOMBIE.");
-            return EntityType.ZOMBIE;
-        }
-        return allowed.get(random.nextInt(allowed.size()));
-    }
-
-    @EventHandler
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onPlayerDeath(PlayerDeathEvent event) {
-        cancelPending(event.getEntity().getUniqueId());
-        if (encounters.containsKey(event.getEntity().getUniqueId()))
-            finish(event.getEntity().getUniqueId(), true, Outcome.DEFEAT);
+        if (event.isCancelled()) return;
+        UUID id = event.getEntity().getUniqueId();
+        Encounter encounter = encounters.get(id);
+        BukkitTask waiting = pending.get(id);
+        if (encounter == null && waiting == null) return;
+        Bukkit.getScheduler().runTask(plugin, () -> {
+            if (event.isCancelled()) return;
+            if (waiting != null && pending.get(id) == waiting) cancelPending(id);
+            if (encounter != null && encounters.get(id) == encounter) finish(id, true, Outcome.DEFEAT);
+        });
     }
 
     @EventHandler
@@ -895,11 +797,19 @@ final class NightmareManager implements Listener {
             finish(event.getPlayer().getUniqueId(), true, Outcome.CANCELLED);
     }
 
-    @EventHandler
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onTeleport(PlayerTeleportEvent event) {
-        if (event.getTo() != null && (!event.getFrom().getWorld().equals(event.getTo().getWorld())
-                || event.getFrom().distanceSquared(event.getTo()) > 16))
-            cancelPending(event.getPlayer().getUniqueId());
+        if (event.isCancelled() || event.getTo() == null) return;
+        Player player = event.getPlayer();
+        UUID id = player.getUniqueId();
+        BukkitTask waiting = pending.get(id);
+        if (waiting == null) return;
+        Location before = event.getFrom().clone();
+        Bukkit.getScheduler().runTask(plugin, () -> {
+            if (event.isCancelled() || pending.get(id) != waiting) return;
+            Location after = player.getLocation();
+            if (after.getWorld() != before.getWorld() || before.distanceSquared(after) > 16) cancelPending(id);
+        });
     }
 
     @EventHandler
@@ -994,40 +904,12 @@ final class NightmareManager implements Listener {
             Entity entity = Bukkit.getEntity(encounter.mob());
             if (entity != null) entity.remove();
         }
-        // The cooldown is anchored to encounter start, never to its outcome.
-        // Preserve existing timestamps for every exit path, including CANCELLED.
-        cooldowns.putIfAbsent(id, encounter.started() + cooldownMillis);
-        stages.put(id, 1);
-        save();
     }
 
     private Component prefix() {
         return Component.text("[", NamedTextColor.DARK_PURPLE)
                 .append(Component.text("Duskweaver", NamedTextColor.GOLD))
                 .append(Component.text("] ", NamedTextColor.DARK_PURPLE));
-    }
-
-    private void load() {
-        if (!progressFile.exists()) return;
-        YamlConfiguration yaml = YamlConfiguration.loadConfiguration(progressFile);
-        ConfigurationSection section = yaml.getConfigurationSection("players");
-        if (section == null) return;
-        for (String key : section.getKeys(false)) try {
-            UUID id = UUID.fromString(key);
-            stages.put(id, Math.max(1, Math.min(3, section.getInt(key + ".stage", 1))));
-            cooldowns.put(id, section.getLong(key + ".cooldown-until", 0));
-        } catch (IllegalArgumentException ignored) { }
-    }
-
-    private void save() {
-        YamlConfiguration yaml = new YamlConfiguration();
-        Set<UUID> ids = new HashSet<>(stages.keySet()); ids.addAll(cooldowns.keySet());
-        for (UUID id : ids) {
-            yaml.set("players." + id + ".stage", stages.getOrDefault(id, 1));
-            yaml.set("players." + id + ".cooldown-until", cooldowns.getOrDefault(id, 0L));
-        }
-        try { yaml.save(progressFile); }
-        catch (IOException ex) { plugin.getLogger().severe("Could not save Nightmare progress: " + ex.getMessage()); }
     }
 
     void shutdown() {
@@ -1037,6 +919,6 @@ final class NightmareManager implements Listener {
         if (beamTask != null) beamTask.cancel();
         clearBeams();
         for (UUID id : new ArrayList<>(encounters.keySet())) finish(id, true);
-        save();
+        cooldowns.close();
     }
 }

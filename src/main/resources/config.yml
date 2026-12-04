@@ -58,6 +58,10 @@ sleep:
   # Sleeping players always count; spectators never count.
   inactivity-timeout-minutes: 5
 
+  # Use VanillaPlusSuite's manual and automatic AFK state when its module is active.
+  # Without the provider, Duskweaver uses the inactivity timeout above.
+  use-vanillaplussuite-afk: false
+
   # Announce countdown starts, cancellations, and completion to the world.
   broadcast-messages: true
 
@@ -89,7 +93,7 @@ nightmares:
   spawn-chance-percent: 5.0
 
   # Real-world minutes before the player can encounter another Nightmare
-  # after an encounter ends, whether they win, lose, or escape.
+  # starting when Tier 1 successfully spawns.
   cooldown-minutes: 240
 
   # Maximum duration of an active encounter, in seconds.
@@ -154,7 +158,7 @@ nightmares:
         - SKELETON
         - SPIDER
 
-    # Tier 2: 50 HP / 25 hearts; full Protection I iron armour.
+    # Tier 2: 45 HP / 22.5 hearts; full Protection I iron armour.
     2:
       health: 45.0
       display-name: "Nightmare Shadow"

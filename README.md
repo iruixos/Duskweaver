@@ -2,6 +2,8 @@
 
 # Duskweaver
 
+**1.4.7** · Paper 26.3 build 270 · Java 25
+
 **Weave time to your will.** A configurable day/night, multiplayer sleeping, weather, and optional Nightmare encounter plugin for Minecraft Paper.
 
 Duskweaver is designed for hard-survival servers that want predictable day/night timing and useful sleep controls without changing the core survival experience.
@@ -19,7 +21,7 @@ Duskweaver is designed for hard-survival servers that want predictable day/night
 ### Nightmares
 Optional, Beta-inspired unsafe-bed encounters:
 - Detect dark, spawnable locations connected to a bed by **bounded ground-level pathfinding**. Open doors and indirect routes may make a bed unsafe; blocked approaches should not.
-- Apply a configurable chance **only after** finding a qualifying unsafe approach (default: **5%**).
+- Require a qualifying unsafe approach and a configurable chance (default: **5%**).
 - Run a **three-tier encounter** with configurable monster pools, equipment, health, rewards, and Tier 3 names/titles.
 - Prioritize collision-free monster positions near the player, including illuminated interiors when there is sufficient room.
 - Display a configurable **Gold / Light Purple** countdown title with a native **PINK** progress BossBar across all three tiers, alongside the Tier 3 health BossBar.
@@ -32,7 +34,7 @@ The default encounter timeout is **300 seconds**, and the default cooldown is **
 
 ## Requirements
 
-- **Server:** Paper 26.3 (API `26.3.build.244-stable`)
+- Paper 26.3 build 270, using the world clock API from `26.3.build.270-stable`.
 - **Java:** 25
 - **Build:** Maven
 - **Folia:** Not supported
@@ -87,6 +89,7 @@ The unsafe-bed check uses a bounded Paper-API traversal, **not** Minecraft's nat
 
 | Command | Permission | Purpose |
 | --- | --- | --- |
+| `/dw status` | Any player or console | Show world phase, sleep quorum and Nightmare state. Players also see their own cooldown. |
 | `/duskweaver reload` | `duskweaver.reload` | Reload supported configuration |
 | `/dw reload` | `duskweaver.reload` | Alias |
 
@@ -111,3 +114,11 @@ The reload permission defaults to operators.
 ## License
 
 Duskweaver is licensed under the MIT License. See [LICENSE](LICENSE) for details.
+
+## 1.4.5 operation
+
+Original daylight and sleep gamerules are recorded per world UUID in `world-rule-recovery.yml` before the plugin takes control. A later world load restores stale overrides. Fixed or unsupported clocks are skipped independently. A failed settings reload retains the active settings, including loot and armour.
+
+`nightmare-progress.yml` remains the cooldown snapshot. A short journal records the start of Tier 1 before announcing it and is compacted by one writer. A malformed snapshot or journal pauses new Nightmares until the files are repaired and the server restarts. The clock and sleep voting continue. For backups include both cooldown files and the gamerule recovery file. A custom tier can use `armor: NONE` or a vanilla full set such as `IRON`, `DIAMOND` or `NETHERITE`.
+
+Set `sleep.use-vanillaplussuite-afk: true` to follow the optional VanillaPlusSuite AFK API. Duskweaver uses its own movement, interaction and chat timer when the provider is unavailable or disabled. Sleepers still count and spectators remain excluded. Successful cross-world travel ends an encounter. Same-world travel away interrupts a pending encounter and leaves an already active encounter running. A cancelled travel or death event leaves the encounter intact.

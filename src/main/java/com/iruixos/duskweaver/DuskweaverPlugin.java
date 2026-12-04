@@ -6,6 +6,14 @@ import org.bukkit.Bukkit;
 import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.configuration.InvalidConfigurationException;
 import java.io.IOException;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
+import java.util.Objects;
+import io.papermc.paper.event.player.AsyncChatEvent;
+import org.bukkit.event.EventPriority;
+import org.bukkit.event.player.PlayerQuitEvent;
+import org.bukkit.event.world.WorldLoadEvent;
+import org.bukkit.event.world.WorldUnloadEvent;
 import org.bukkit.GameMode;
 import org.bukkit.GameRules;
 import org.bukkit.World;
@@ -31,6 +39,14 @@ public final class DuskweaverPlugin extends JavaPlugin implements Listener {
     private final Map<String, WorldClock> clocks = new HashMap<>();
     private final Map<UUID, Long> lastActivity = new HashMap<>();
     private NightmareManager nightmares;
+    private RuleJournal journal;
+    private Set<String> wantedWorlds = Set.of();
+    private YamlConfiguration activeConfig;
+    private NightmareSettings nightmareSettings;
+    private final AfkProvider afkProvider = new AfkProvider();
+    private boolean useSuiteAfk;
+    YamlConfiguration settings() { return activeConfig; }
+    NightmareSettings nightmareSettings() { return nightmareSettings; }
     private BukkitTask clockTask;
     private BukkitTask sleepTask;
     private double dayStep;
@@ -47,6 +63,13 @@ public final class DuskweaverPlugin extends JavaPlugin implements Listener {
     @Override
     public void onEnable() {
         saveDefaultConfig();
+        try {
+            journal = new RuleJournal(getDataFolder().toPath().resolve("world-rule-recovery.yml"));
+        } catch (IOException | InvalidConfigurationException ex) {
+            getLogger().severe("Cannot safely recover world gamerules: " + ex.getMessage());
+            Bukkit.getPluginManager().disablePlugin(this);
+            return;
+        }
         if (!configure()) {
             getLogger().severe("Invalid configuration. Disabling Duskweaver.");
             Bukkit.getPluginManager().disablePlugin(this);
@@ -87,46 +110,71 @@ public final class DuskweaverPlugin extends JavaPlugin implements Listener {
     }
 
     private boolean configure() {
-        // Reject malformed YAML before replacing the active configuration.
-        if (getDataFolder().toPath().resolve("config.yml").toFile().isFile()) {
-            try {
-                new YamlConfiguration().load(getDataFolder().toPath().resolve("config.yml").toFile());
-            } catch (IOException | InvalidConfigurationException ex) {
-                getLogger().severe("Invalid config.yml; previous runtime settings retained: " + ex.getMessage());
-                return false;
+        YamlConfiguration cfg = new YamlConfiguration();
+        NightmareSettings nextNightmares;
+        try (var stream = Objects.requireNonNull(getResource("config.yml"));
+             var reader = new InputStreamReader(stream, StandardCharsets.UTF_8)) {
+            YamlConfiguration defaults = new YamlConfiguration();
+            defaults.load(reader);
+            cfg.load(getDataFolder().toPath().resolve("config.yml").toFile());
+            // Preserve administrator-defined reward pools exactly, including removals.
+            Set<String> customTables = new HashSet<>();
+            for (int n = 1; n <= 3; n++) {
+                String table = "nightmares.rewards.tiers." + n;
+                if (cfg.isConfigurationSection(table)) customTables.add(table + ".");
             }
-        }
-        reloadConfig();
-        double day = getConfig().getDouble("day-length-minutes", -1);
-        double night = getConfig().getDouble("night-length-minutes", -1);
-        boolean enabled = getConfig().getBoolean("sleep.enabled", true);
-        boolean single = getConfig().getBoolean("sleep.one-player-sleep", false);
-        boolean majority = getConfig().getBoolean("sleep.majority-vote", true);
-        int countdown = getConfig().getInt("sleep.countdown-seconds", -1);
-        double idleMinutes = getConfig().getDouble("sleep.inactivity-timeout-minutes", -1);
-        double clearMinutes = getConfig().getDouble("sleep.clear-weather-duration-minutes", -1);
-        if (!Double.isFinite(clearMinutes) || clearMinutes < 0 || clearMinutes > Integer.MAX_VALUE / 1200.0) {
-            getLogger().severe("Invalid clear-weather-duration-minutes; must be nonnegative and fit in integer ticks.");
+            for (String key : defaults.getKeys(true)) {
+                if (customTables.stream().anyMatch(key::startsWith)) continue;
+                Object expected = defaults.get(key);
+                Object actual = cfg.get(key);
+                if (defaults.isConfigurationSection(key)) {
+                    if (actual != null && !cfg.isConfigurationSection(key))
+                        throw new IllegalArgumentException(key + " must be a section");
+                } else if (actual == null) {
+                    cfg.set(key, expected);
+                } else if (expected instanceof Boolean && !(actual instanceof Boolean)
+                        || expected instanceof Number && !(actual instanceof Number)
+                        || expected instanceof String && !(actual instanceof String)
+                        || expected instanceof java.util.List<?> && (!(actual instanceof java.util.List<?> items)
+                            || items.stream().anyMatch(v -> !(v instanceof String)))) {
+                    throw new IllegalArgumentException("Invalid value type at " + key);
+                }
+            }
+            nextNightmares = NightmareSettings.read(cfg, defaults);
+            double chance = cfg.getDouble("nightmares.spawn-chance-percent", Double.NaN);
+            if (!Double.isFinite(chance) || chance < 0 || chance > 100)
+                throw new IllegalArgumentException("Invalid Nightmare probability");
+            long cooldown = cfg.getLong("nightmares.cooldown-minutes", -1);
+            if (cooldown < 0 || cooldown > (Long.MAX_VALUE - System.currentTimeMillis()) / 60000L)
+                throw new IllegalArgumentException("Invalid Nightmare cooldown");
+        } catch (IOException | InvalidConfigurationException | RuntimeException ex) {
+            getLogger().severe("Configuration rejected: " + ex.getMessage());
             return false;
         }
-        if (!Double.isFinite(day) || !Double.isFinite(night) || day <= 0 || night <= 0
+        double day = cfg.getDouble("day-length-minutes", -1);
+        double night = cfg.getDouble("night-length-minutes", -1);
+        boolean enabled = cfg.getBoolean("sleep.enabled", true);
+        boolean single = cfg.getBoolean("sleep.one-player-sleep", false);
+        boolean majority = cfg.getBoolean("sleep.majority-vote", true);
+        int countdown = cfg.getInt("sleep.countdown-seconds", -1);
+        double idleMinutes = cfg.getDouble("sleep.inactivity-timeout-minutes", -1);
+        double clearMinutes = cfg.getDouble("sleep.clear-weather-duration-minutes", -1);
+        if (!Double.isFinite(clearMinutes) || clearMinutes < 0 || clearMinutes > Integer.MAX_VALUE / 1200.0
+                || !Double.isFinite(day) || !Double.isFinite(night) || day <= 0 || night <= 0
                 || !Double.isFinite(idleMinutes) || idleMinutes < 0 || idleMinutes > 100000
                 || countdown < 0 || countdown > 86400 || (enabled && single && majority)) {
-            getLogger().severe("Invalid day/night lengths, sleep settings, or both sleep modes enabled.");
+            getLogger().severe("Invalid day/night durations or sleep configuration.");
             return false;
         }
         double nextDayStep = 12000.0 / (day * 1200.0);
         double nextNightStep = 12000.0 / (night * 1200.0);
-        if (!Double.isFinite(nextDayStep) || !Double.isFinite(nextNightStep)) return false;
-        Set<String> wanted = new HashSet<>(getConfig().getStringList("worlds"));
-        // Snapshot the ORIGINAL rules before releasing worlds on reload.
-        Map<String, Boolean> oldDayRules = new HashMap<>();
-        Map<String, Integer> oldSleepRules = new HashMap<>();
-        for (var entry : clocks.entrySet()) {
-            oldDayRules.put(entry.getKey(), entry.getValue().originalDaylightCycle);
-            oldSleepRules.put(entry.getKey(), entry.getValue().originalSleepingPercentage);
-        }
-        releaseAll();
+        if (!Double.isFinite(nextDayStep) || !Double.isFinite(nextNightStep)
+                || nextDayStep <= 0 || nextNightStep <= 0 || nextDayStep > 12000 || nextNightStep > 12000) return false;
+        wantedWorlds = Set.copyOf(cfg.getStringList("worlds"));
+        boolean firstLoad = activeConfig == null;
+        activeConfig = cfg;
+        nightmareSettings = nextNightmares;
+        useSuiteAfk = cfg.getBoolean("sleep.use-vanillaplussuite-afk", false);
         dayStep = nextDayStep;
         nightStep = nextNightStep;
         sleepEnabled = enabled;
@@ -134,29 +182,13 @@ public final class DuskweaverPlugin extends JavaPlugin implements Listener {
         majorityVote = majority;
         countdownSeconds = countdown;
         idleTimeoutMillis = (long) (idleMinutes * 60000.0);
-        broadcast = getConfig().getBoolean("sleep.broadcast-messages", true);
-        clearWeatherOnSkip = getConfig().getBoolean("sleep.clear-weather-on-skip", true);
+        broadcast = cfg.getBoolean("sleep.broadcast-messages", true);
+        clearWeatherOnSkip = cfg.getBoolean("sleep.clear-weather-on-skip", true);
         clearWeatherDurationTicks = (int) Math.round(clearMinutes * 1200.0);
-        for (String name : wanted) {
-            World world = Bukkit.getWorld(name);
-            if (world == null) {
-                getLogger().warning("World not loaded: " + name);
-                continue;
-            }
-            Boolean daylight = world.getGameRuleValue(GameRules.ADVANCE_TIME);
-            Integer sleeping = world.getGameRuleValue(GameRules.PLAYERS_SLEEPING_PERCENTAGE);
-            if (daylight == null || sleeping == null) {
-                getLogger().warning("Could not read gamerules for " + name);
-                continue;
-            }
-            WorldClock clock = new WorldClock(oldDayRules.getOrDefault(name, daylight),
-                    oldSleepRules.getOrDefault(name, sleeping), world.getFullTime());
-            world.setGameRule(GameRules.ADVANCE_TIME, false);
-            // 101% prevents vanilla from skipping before our countdown expires.
-            // When both custom modes are off, we still use the original percentage
-            // to calculate quorum but retain control of the countdown.
-            world.setGameRule(GameRules.PLAYERS_SLEEPING_PERCENTAGE, 101);
-            clocks.put(name, clock);
+        for (World world : Bukkit.getWorlds()) {
+            if (!wantedWorlds.contains(world.getName())) release(world, firstLoad);
+            else if (!clocks.containsKey(world.getName())) acquire(world);
+            else clocks.get(world.getName()).countdownStart = -1;
         }
         if (nightmares != null) nightmares.configure();
         getLogger().info("Managing " + clocks.size() + " worlds; day=" + day + "m, night=" + night
@@ -166,38 +198,84 @@ public final class DuskweaverPlugin extends JavaPlugin implements Listener {
 
     boolean isManagedWorld(World world) { return clocks.containsKey(world.getName()); }
 
+    static long initialClockTime(World world) {
+        if (world.isFixedTime()) throw new IllegalArgumentException("fixed-time dimension");
+        var clock = world.getDefaultClock();
+        if (clock == null) throw new IllegalArgumentException("dimension has no default clock");
+        return world.getFullTime(clock);
+    }
+
+    private void acquire(World world) {
+        try {
+            long initialTime = initialClockTime(world);
+            RuleJournal.Baseline baseline = journal.acquire(world);
+            clocks.put(world.getName(), new WorldClock(baseline.sleeping(), initialTime));
+        } catch (IOException | RuntimeException ex) {
+            getLogger().warning("Skipping world " + world.getName() + ": " + ex.getMessage());
+            release(world, false);
+        }
+    }
+
+    @EventHandler public void onWorldLoad(WorldLoadEvent event) {
+        World world = event.getWorld();
+        if (wantedWorlds.contains(world.getName())) acquire(world);
+        else release(world, true);
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onWorldUnload(WorldUnloadEvent event) { release(event.getWorld(), false); }
+
+    private void release(World world, boolean freshlyLoaded) {
+        clocks.remove(world.getName());
+        try { journal.restore(world, freshlyLoaded); }
+        catch (IOException | RuntimeException ex) {
+            getLogger().severe("Cannot restore gamerules for " + world.getName() + ": " + ex.getMessage());
+        }
+    }
+
     private void tickClocks() {
-        for (var entry : clocks.entrySet()) {
+        var worlds = clocks.entrySet().iterator();
+        while (worlds.hasNext()) {
+            var entry = worlds.next();
             World world = Bukkit.getWorld(entry.getKey());
             if (world == null) continue;
-            WorldClock clock = entry.getValue();
-            long current = world.getFullTime();
-            if (current != clock.lastFullTime) {
-                clock.fraction = 0;
-                clock.lastFullTime = current;
+            try { tickClock(world, entry.getValue()); }
+            catch (RuntimeException ex) {
+                worlds.remove();
+                try { journal.restore(world, false); }
+                catch (IOException | RuntimeException restore) { ex.addSuppressed(restore); }
+                getLogger().warning("Stopped clock for " + world.getName() + ": " + ex.getMessage());
             }
-            long time = Math.floorMod(current, 24000L);
-            // An active or pending Nightmare may run past the normal night length.
-            // Freeze immediately before dawn; resume on the first tick after resolution.
+        }
+    }
+
+    private void tickClock(World world, WorldClock clock) {
+        long current = world.getFullTime();
+        if (current != clock.lastFullTime) {
+            clock.fraction = 0;
+            clock.lastFullTime = current;
+        }
+        long time = Math.floorMod(current, 24000L);
+        // An active or pending Nightmare may run past the normal night length.
+        // Freeze immediately before dawn; resume on the first tick after resolution.
+        if (nightmares != null && nightmares.hasActiveNightmare(world)
+                && time >= 23999L) {
+            clock.fraction = 0;
+            return;
+        }
+        clock.fraction += time < 12000 ? dayStep : nightStep;
+        long advance = (long) Math.floor(clock.fraction);
+        if (advance > 0) {
             if (nightmares != null && nightmares.hasActiveNightmare(world)
-                    && time >= 12000L && time >= 23999L) {
+                    && time >= 12000L)
+                advance = Math.min(advance, 23999L - time);
+            if (advance == 0) {
                 clock.fraction = 0;
-                continue;
+                return;
             }
-            clock.fraction += time < 12000 ? dayStep : nightStep;
-            long advance = (long) Math.floor(clock.fraction);
-            if (advance > 0) {
-                if (nightmares != null && nightmares.hasActiveNightmare(world)
-                        && time >= 12000L)
-                    advance = Math.min(advance, 23999L - time);
-                if (advance == 0) {
-                    clock.fraction = 0;
-                    continue;
-                }
-                clock.fraction -= advance;
-                world.setFullTime(current + advance);
-                clock.lastFullTime = current + advance;
-            }
+            clock.fraction -= advance;
+            world.setFullTime(current + advance);
+            clock.lastFullTime = current + advance;
         }
     }
 
@@ -224,25 +302,14 @@ public final class DuskweaverPlugin extends JavaPlugin implements Listener {
             long time = Math.floorMod(world.getFullTime(), 24000L);
             // During a daytime thunderstorm, vanilla allows players to sleep.
             // Treat this as a weather skip, not a night skip: preserve the clock.
-            boolean daytimeThunderstorm = time < 12000 && world.isThundering();
+            boolean daytimeThunderstorm = time < 12000 && clearWeatherOnSkip && world.isThundering();
             boolean nighttime = time >= 12000;
             if (!sleepEnabled || (!nighttime && !daytimeThunderstorm)) {
                 cancelCountdown(world, clock);
                 continue;
             }
-            int eligible = 0;
-            int sleeping = 0;
-            for (Player player : world.getPlayers()) {
-                if (player.getGameMode() == GameMode.SPECTATOR) continue;
-                boolean asleep = player.isSleeping();
-                if (asleep) sleeping++;
-                if (asleep || idleTimeoutMillis == 0
-                        || now - lastActivity.getOrDefault(player.getUniqueId(), now) <= idleTimeoutMillis) eligible++;
-            }
-            int required;
-            if (onePlayerSleep) required = 1;
-            else if (majorityVote) required = eligible <= 2 ? 1 : eligible / 2 + 1;
-            else required = Math.max(1, (int) Math.ceil(eligible * clock.originalSleepingPercentage / 100.0));
+            Vote vote = votes(world, clock, now);
+            int eligible = vote.eligible(), sleeping = vote.sleeping(), required = vote.required();
             if (eligible == 0 || sleeping == 0 || sleeping < required) {
                 cancelCountdown(world, clock);
                 continue;
@@ -269,7 +336,7 @@ public final class DuskweaverPlugin extends JavaPlugin implements Listener {
                 // or a world clock can cross from day into night.
                 long fullTime = world.getFullTime();
                 long currentTime = Math.floorMod(fullTime, 24000L);
-                boolean stormSkip = currentTime < 12000 && world.isThundering();
+                boolean stormSkip = currentTime < 12000 && clearWeatherOnSkip && world.isThundering();
                 if (currentTime < 12000 && !stormSkip) {
                     cancelCountdown(world, clock);
                     continue;
@@ -280,8 +347,10 @@ public final class DuskweaverPlugin extends JavaPlugin implements Listener {
                     clock.lastFullTime = world.getFullTime();
                     clock.fraction = 0;
                 }
-                clearWeatherAfterSleep(world);
                 clock.countdownStart = -1;
+                if (!stormSkip && Math.floorMod(world.getFullTime(), 24000L) != 0L) continue;
+                clearWeatherAfterSleep(world);
+                if (stormSkip && (world.hasStorm() || world.isThundering())) continue;
                 if (broadcast) {
                     Component success = prefix().append(Component.text(
                             stormSkip ? "Thunderstorm cleared!" : "Good morning!", NamedTextColor.GOLD));
@@ -321,13 +390,34 @@ public final class DuskweaverPlugin extends JavaPlugin implements Listener {
     }
 
     private void releaseAll() {
-        for (var entry : clocks.entrySet()) {
-            World world = Bukkit.getWorld(entry.getKey());
-            if (world == null) continue;
-            world.setGameRule(GameRules.ADVANCE_TIME, entry.getValue().originalDaylightCycle);
-            world.setGameRule(GameRules.PLAYERS_SLEEPING_PERCENTAGE, entry.getValue().originalSleepingPercentage);
-        }
+        if (journal == null) return;
+        for (World world : Bukkit.getWorlds()) if (clocks.containsKey(world.getName())) release(world, false);
         clocks.clear();
+    }
+
+    private record Vote(int eligible, int sleeping, int required) {}
+    private Vote votes(World world, WorldClock clock, long now) {
+        int eligible = 0, sleeping = 0;
+        for (Player player : world.getPlayers()) {
+            if (player.getGameMode() == GameMode.SPECTATOR) continue;
+            if (player.isSleeping()) { sleeping++; eligible++; continue; }
+            Boolean afk = useSuiteAfk ? afkProvider.isAfk(player.getUniqueId()) : null;
+            if (afk != null ? !afk : idleTimeoutMillis == 0
+                    || now - lastActivity.getOrDefault(player.getUniqueId(), now) <= idleTimeoutMillis) eligible++;
+        }
+        int required = onePlayerSleep ? 1 : majorityVote ? eligible / 2 + 1
+                : Math.max(1, (int) Math.ceil(eligible * (double) clock.originalSleepingPercentage / 100.0));
+        return new Vote(eligible, sleeping, required);
+    }
+
+    @EventHandler public void onQuit(PlayerQuitEvent event) { lastActivity.remove(event.getPlayer().getUniqueId()); }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onChat(AsyncChatEvent event) {
+        UUID id = event.getPlayer().getUniqueId();
+        Bukkit.getScheduler().runTask(this, () -> {
+            if (Bukkit.getPlayer(id) != null) lastActivity.put(id, System.currentTimeMillis());
+        });
     }
 
     @EventHandler
@@ -335,13 +425,15 @@ public final class DuskweaverPlugin extends JavaPlugin implements Listener {
         lastActivity.put(event.getPlayer().getUniqueId(), System.currentTimeMillis());
     }
 
-    @EventHandler
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onMove(PlayerMoveEvent event) {
         if (event.getTo() == null) return;
         var from = event.getFrom();
         var to = event.getTo();
-        if (from.getX() != to.getX() || from.getY() != to.getY() || from.getZ() != to.getZ()
-                || from.getYaw() != to.getYaw() || from.getPitch() != to.getPitch()) {
+        var input = event.getPlayer().getCurrentInput();
+        boolean intentional = input.isForward() || input.isBackward() || input.isLeft() || input.isRight() || input.isJump();
+        if (from.getYaw() != to.getYaw() || from.getPitch() != to.getPitch()
+                || intentional && (from.getX() != to.getX() || from.getY() != to.getY() || from.getZ() != to.getZ())) {
             lastActivity.put(event.getPlayer().getUniqueId(), System.currentTimeMillis());
         }
     }
@@ -354,8 +446,22 @@ public final class DuskweaverPlugin extends JavaPlugin implements Listener {
     @Override
     public boolean onCommand(@NotNull CommandSender sender, @NotNull Command command,
                              @NotNull String label, @NotNull String[] args) {
+        if (args.length == 1 && args[0].equalsIgnoreCase("status")) {
+            Player viewer = sender instanceof Player p ? p : null;
+            if (viewer != null && !isManagedWorld(viewer.getWorld())) sender.sendMessage("This world is unmanaged.");
+            if (clocks.isEmpty() && viewer == null) sender.sendMessage("No worlds are currently managed.");
+            for (World world : Bukkit.getWorlds()) {
+                WorldClock clock = clocks.get(world.getName());
+                if (clock == null || viewer != null && !viewer.getWorld().equals(world)) continue;
+                Vote vote = votes(world, clock, System.currentTimeMillis());
+                sender.sendMessage(world.getName() + " · " + (world.getTime() < 12000 ? "day" : "night")
+                        + " · " + vote.sleeping() + "/" + vote.required() + " sleeping (" + vote.eligible()
+                        + " eligible) · " + nightmares.status(world, viewer));
+            }
+            return true;
+        }
         if (args.length != 1 || !args[0].equalsIgnoreCase("reload")) {
-            sender.sendMessage("Usage: /" + label + " reload");
+            sender.sendMessage("Usage: /" + label + " <reload|status>");
             return true;
         }
         if (!sender.hasPermission("duskweaver.reload")) {
@@ -368,15 +474,13 @@ public final class DuskweaverPlugin extends JavaPlugin implements Listener {
     }
 
     private static final class WorldClock {
-        final boolean originalDaylightCycle;
         final int originalSleepingPercentage;
         long lastFullTime;
         double fraction;
         long countdownStart = -1;
         long lastNightmareWarning = 0L;
 
-        WorldClock(boolean daylight, int sleepingPercentage, long fullTime) {
-            originalDaylightCycle = daylight;
+        WorldClock(int sleepingPercentage, long fullTime) {
             originalSleepingPercentage = sleepingPercentage;
             lastFullTime = fullTime;
         }
