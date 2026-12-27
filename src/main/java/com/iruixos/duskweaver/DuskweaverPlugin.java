@@ -135,7 +135,7 @@ public final class DuskweaverPlugin extends JavaPlugin implements Listener {
                 UUID id = world.getUID();
                 if (settings.worlds().contains(world.getName())) {
                     ManagedClock existing = clocks.get(id);
-                    if (existing == null) acquire(world);
+                    if (existing == null) acquire(world, startup || restorePending.contains(id));
                     else existing.reset();
                 } else if (startup || clocks.containsKey(id) || restorePending.contains(id)) {
                     release(world, startup);
@@ -161,10 +161,10 @@ public final class DuskweaverPlugin extends JavaPlugin implements Listener {
         return world.getFullTime(clock);
     }
 
-    private void acquire(World world) {
+    private void acquire(World world, boolean recover) {
         try {
             long initialTime = initialClockTime(world);
-            RuleJournal.Baseline baseline = journal.acquire(world);
+            RuleJournal.Baseline baseline = journal.acquire(world, recover);
             clocks.put(world.getUID(), new ManagedClock(world, baseline.sleeping(), initialTime));
             restorePending.remove(world.getUID());
             ticking = clocks.values().toArray(ManagedClock[]::new);
@@ -177,7 +177,7 @@ public final class DuskweaverPlugin extends JavaPlugin implements Listener {
     @EventHandler
     public void onWorldLoad(WorldLoadEvent event) {
         World world = event.getWorld();
-        if (settings.worlds().contains(world.getName())) acquire(world);
+        if (settings.worlds().contains(world.getName())) acquire(world, true);
         else release(world, true);
     }
 
@@ -191,7 +191,13 @@ public final class DuskweaverPlugin extends JavaPlugin implements Listener {
         UUID id = world.getUID();
         if (clocks.remove(id) != null) {
             ticking = clocks.values().toArray(ManagedClock[]::new);
-            if (nightmares != null) nightmares.release(world);
+            if (nightmares != null) {
+                try {
+                    nightmares.release(world);
+                } catch (RuntimeException ex) {
+                    getLogger().warning("Nightmare cleanup failed in " + world.getName() + ": " + ex.getMessage());
+                }
+            }
         }
         try {
             journal.restore(world, freshlyLoaded);

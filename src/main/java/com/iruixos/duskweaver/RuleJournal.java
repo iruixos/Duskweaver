@@ -38,17 +38,17 @@ final class RuleJournal {
         }
     }
 
-    Baseline acquire(World world) throws IOException {
+    Baseline acquire(World world, boolean recover) throws IOException {
         UUID id = world.getUID();
         boolean daylight = Objects.requireNonNull(world.getGameRuleValue(GameRules.ADVANCE_TIME));
         int sleeping = Objects.requireNonNull(world.getGameRuleValue(GameRules.PLAYERS_SLEEPING_PERCENTAGE));
-        Baseline baseline = remember(id, daylight, sleeping);
+        // A live opt-in after a successful release must respect even false/101 chosen by an admin.
+        Baseline baseline = recover ? remember(id, daylight, sleeping) : save(id, new Baseline(daylight, sleeping));
         // A game rule change listener can replace the value and still allow the event.
         if ((daylight && !world.setGameRule(GameRules.ADVANCE_TIME, false))
                 || (sleeping != 101 && !world.setGameRule(GameRules.PLAYERS_SLEEPING_PERCENTAGE, 101))
                 || !Boolean.FALSE.equals(world.getGameRuleValue(GameRules.ADVANCE_TIME))
                 || !Objects.equals(world.getGameRuleValue(GameRules.PLAYERS_SLEEPING_PERCENTAGE), 101)) {
-            restore(world, false);
             throw new IOException("Server declined the requested gamerule");
         }
         return baseline;
@@ -58,7 +58,11 @@ final class RuleJournal {
         Baseline previous = entries.get(id);
         Baseline baseline = new Baseline(previous != null && !daylight ? previous.daylight : daylight,
                 previous != null && sleeping == 101 ? previous.sleeping : sleeping);
-        if (!baseline.equals(previous)) {
+        return save(id, baseline);
+    }
+
+    private Baseline save(UUID id, Baseline baseline) throws IOException {
+        if (!baseline.equals(entries.get(id))) {
             Map<UUID, Baseline> next = new HashMap<>(entries);
             next.put(id, baseline);
             write(next);
