@@ -1,5 +1,6 @@
 package com.iruixos.duskweaver;
 
+import io.papermc.paper.ServerBuildInfo;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.format.NamedTextColor;
 import org.bukkit.Bukkit;
@@ -31,6 +32,7 @@ import org.jetbrains.annotations.NotNull;
 
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -85,19 +87,23 @@ public final class DuskweaverPlugin extends JavaPlugin implements Listener {
     }
 
     private void printStartupBanner() {
-        String version = getPluginMeta().getVersion();
-        String[] lines = {
-                "",
-                "+--------------------------------+",
-                String.format("| %-30s |", "[DW] Duskweaver v" + version),
-                "|      by iruixos                |",
-                "|      Paper 26.3 / MC 26.3      |",
-                "+--------------------------------+",
-                ""
-        };
+        ServerBuildInfo server = ServerBuildInfo.buildInfo();
+        var buildNumber = server.buildNumber();
+        String build = buildNumber.isPresent() ? " #" + buildNumber.getAsInt() : "";
+        List<String> lines = List.of(
+                "[DW] Duskweaver v" + getPluginMeta().getVersion(),
+                "     by iruixos",
+                "     " + server.brandName() + " " + server.minecraftVersionId() + build
+                        + " / MC " + getServer().getMinecraftVersion());
+        int width = Math.max(30, lines.stream().mapToInt(String::length).max().orElseThrow());
+        String border = "+" + "-".repeat(width + 2) + "+";
+        getLogger().info("");
+        getLogger().info(border);
         for (String line : lines) {
-            getLogger().info(line);
+            getLogger().info("| " + line + " ".repeat(width - line.length()) + " |");
         }
+        getLogger().info(border);
+        getLogger().info("");
     }
 
     @Override

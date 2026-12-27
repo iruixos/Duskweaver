@@ -2,7 +2,7 @@
 
 # Duskweaver
 
-**1.4.7** · Paper 26.3 build 270 · Java 25
+**1.4.8-dev.2** · Paper 26.4.1 build 88 beta · Java 25 build target
 
 **Weave time to your will.** A configurable day/night, multiplayer sleeping, weather, and optional Nightmare encounter plugin for Minecraft Paper.
 
@@ -34,7 +34,7 @@ The default encounter timeout is **300 seconds**, and the default cooldown is **
 
 ## Requirements
 
-- Paper 26.3 build 270, using the world clock API from `26.3.build.270-stable`.
+- Paper. This candidate targets `26.4.1.build.88-beta` and declares API version `26.4.1`.
 - **Java:** 25
 - **Build:** Maven
 - **Folia:** Not supported
