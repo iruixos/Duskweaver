@@ -13,7 +13,8 @@
 # -----------------------------------------------------------------------------
 # Set the real-world duration of Minecraft's day and night, in minutes.
 # Day covers clock time 0–11999; night covers 12000–23999.
-# Durations assume the server maintains 20 TPS.
+# Durations assume the server maintains 20 TPS and round to the nearest
+# server tick. Each phase must last at least one tick.
 # -----------------------------------------------------------------------------
 
 day-length-minutes: 15.0
@@ -25,6 +26,7 @@ night-length-minutes: 5.0
 # -----------------------------------------------------------------------------
 # Duskweaver only controls worlds listed here.
 # Use each world's exact name as it appears on the server.
+# Use worlds: [] to release all worlds. Fixed-time and clockless worlds are skipped.
 # -----------------------------------------------------------------------------
 
 worlds:
@@ -38,10 +40,11 @@ worlds:
 # -----------------------------------------------------------------------------
 
 sleep:
-  # Enable or disable Duskweaver's sleep-skipping management.
+  # False turns off sleep skips in managed worlds. Duskweaver keeps control
+  # of the clock and suppresses vanilla skips until the world is released.
   enabled: true
 
-  # Choose one sleep voting mode:
+  # Choose one sleep voting mode.
   #   one-player-sleep: true  / majority-vote: false = one sleeper required
   #   one-player-sleep: false / majority-vote: true  = strict majority
   #   both false = original vanilla sleep threshold, with countdown
@@ -49,7 +52,8 @@ sleep:
   one-player-sleep: true
   majority-vote: false
 
-  # Seconds the required number of players must remain asleep.
+  # Whole seconds the required number of players must remain asleep (0–86400).
+  # A daytime storm vote only clears weather and cannot carry over into night.
   countdown-seconds: 10
 
   # Ignore inactive players when calculating the sleep majority.
@@ -84,19 +88,21 @@ sleep:
 # -----------------------------------------------------------------------------
 
 nightmares:
-  # Master switch for Nightmare encounters.
+  # Master switch for Nightmare encounters on Normal and Hard.
   enabled: true
+  # Whole seconds from the omen to the first wave (0–30). A new light or
+  # closed door can make the bed safe before a cooldown starts.
   start-delay-seconds: 5
   debug: false
 
   # Percentage chance of an encounter after an unsafe sleep attempt.
   spawn-chance-percent: 5.0
 
-  # Real-world minutes before the player can encounter another Nightmare
+  # Whole real-world minutes before the player can encounter another Nightmare
   # starting when Tier 1 successfully spawns.
   cooldown-minutes: 240
 
-  # Maximum duration of an active encounter, in seconds.
+  # Whole seconds across all waves (minimum 10).
   encounter-timeout-seconds: 300
   # Gold title, Light Purple time, native PINK progress bar.
   countdown-bossbar:
@@ -104,31 +110,34 @@ nightmares:
 
   # Beta-inspired unsafe-bed detection. Only loaded chunks are searched.
   # A bounded ground-level path search allows corners and open doors.
+  # Horizontal radius 2–24. A dark cell must be at least three blocks away.
   search-radius: 24
+  # Vertical limit 1–16 blocks above or below the bed.
   vertical-search-range: 16
-  # Encounter mobs now prefer valid locations 2-6 blocks from the player,
+  # Encounter mobs prefer valid locations 2–6 blocks from the player,
   # even in illuminated rooms. Two-block ceilings support standard zombies.
   pathfinding:
-    # Random selections among reachable, dark spawn locations.
+    # If close placement fails, sample this many dark locations without
+    # replacement before trying the remaining reachable locations (1–100).
     random-attempts: 20
-    # Maximum path nodes examined per sleep attempt (server-tick safety).
+    # Maximum nodes per search, including the pre-spawn check (128–12000).
     max-visited-nodes: 3000
 
   # Bed types eligible for Nightmare encounters.
   regular-beds: true
   straw-beds: true
 
-  # Continuous, beacon-like light column follows each Nightmare mob.
-  # Uses a glowing display entity, not real beacon blocks or particles.
   # Server-wide announcements after an encounter ends.
   broadcasts:
     outcomes:
       enabled: true
 
   visuals:
-    # Cosmetic explosion when each wave's monster appears; never damages blocks or entities.
+    # The cosmetic explosion has sound and particles only.
     spawn-explosion:
       enabled: true
+    # A glowing display follows each mob. Height is 2–32 blocks.
+    # The update interval is 1–40 ticks. No world blocks change.
     beam:
       enabled: true
       height-blocks: 12
@@ -144,9 +153,10 @@ nightmares:
   # Armour enchantments apply to each equipped armour piece.
   # ---------------------------------------------------------------------------
 
-  # Monster lists accept hostile Minecraft entity IDs (e.g. HUSK, STRAY).
+  # Valid monsters include ZOMBIE, SKELETON, SPIDER, HUSK, WITHER_SKELETON,
+  # STRAY, BOGGED, DROWNED, CAVE_SPIDER and ZOMBIE_VILLAGER.
   # Armour is only equipped when the selected mob supports equipment slots.
-  # Bosses and non-hostile entities are rejected; invalid entries log warnings.
+  # Invalid entries reject a reload and keep the current settings active.
   tiers:
     # Tier 1: 30 HP / 15 hearts; no configured armour.
     # A random monster is selected from this list for each encounter.
@@ -214,8 +224,10 @@ nightmares:
   # Each tier has a separate reward pool; the same material cannot
   # be selected twice within a single tier's reward rolls.
   #
-  # weight: relative selection likelihood within that tier.
-  # min/max: inclusive item quantity range for the selected reward.
+  # Each item needs a nonnegative integer weight. Zero excludes the item.
+  # The min and max values include both endpoints and must be whole numbers.
+  # A custom tier replaces its default pool. Use {} to award nothing.
+  # At most 256 item stacks can be awarded per wave after multiplication.
   # ---------------------------------------------------------------------------
 
   rewards:
@@ -238,7 +250,7 @@ nightmares:
       2: 2
       3: 3
     tiers:
-      # Tier 1: modest survival rewards.
+      # Tier 1 gives modest survival rewards.
       1:
         IRON_INGOT: {weight: 30, min: 6, max: 12}
         GOLD_INGOT: {weight: 20, min: 3, max: 9}
@@ -247,7 +259,7 @@ nightmares:
         GOLDEN_CARROT: {weight: 10, min: 2, max: 4}
         ENDER_PEARL: {weight: 10, min: 1, max: 1}
 
-      # Tier 2: stronger rewards for an armoured opponent.
+      # Tier 2 gives stronger rewards for an armoured opponent.
       2:
         EMERALD: {weight: 25, min: 2, max: 40}
         GOLD_INGOT: {weight: 20, min: 4, max: 12}
@@ -256,7 +268,7 @@ nightmares:
         GOLDEN_APPLE: {weight: 15, min: 1, max: 2}
         ENDER_PEARL: {weight: 10, min: 2, max: 3}
 
-      # Tier 3: premium rewards.
+      # Tier 3 gives premium rewards.
       3:
         EMERALD: {weight: 25, min: 15, max: 100}
         DIAMOND: {weight: 25, min: 5, max: 10}
