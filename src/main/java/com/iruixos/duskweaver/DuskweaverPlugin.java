@@ -298,29 +298,29 @@ public final class DuskweaverPlugin extends JavaPlugin implements Listener {
                              @NotNull String label, @NotNull String[] args) {
         if (args.length == 1 && args[0].equalsIgnoreCase("status")) {
             Player viewer = sender instanceof Player p ? p : null;
-            if (viewer != null && !isManagedWorld(viewer.getWorld())) sender.sendMessage("This world is unmanaged.");
-            if (clocks.isEmpty() && viewer == null) sender.sendMessage("No worlds are currently managed.");
+            if (viewer != null && !isManagedWorld(viewer.getWorld())) sender.sendMessage(Component.text("This world is unmanaged."));
+            if (clocks.isEmpty() && viewer == null) sender.sendMessage(Component.text("No worlds are currently managed."));
             for (ManagedClock clock : ticking) {
                 World world = clock.world;
                 if (viewer != null && !viewer.getWorld().equals(world)) continue;
                 var vote = votes.count(world.getPlayers(), clock.originalSleepingPercentage, settings.sleep(),
                         System.currentTimeMillis(), true);
-                sender.sendMessage(world.getName() + " · " + (world.getTime() < ManagedClock.DUSK ? "day" : "night")
+                sender.sendMessage(Component.text(world.getName() + " · " + (world.getTime() < ManagedClock.DUSK ? "day" : "night")
                         + " · " + vote.sleeping() + "/" + vote.required() + " sleeping (" + vote.eligible()
-                        + " eligible) · " + nightmares.status(world, viewer));
+                        + " eligible) · " + nightmares.status(world, viewer)));
             }
             return true;
         }
         if (args.length != 1 || !args[0].equalsIgnoreCase("reload")) {
-            sender.sendMessage("Usage: /" + label + " <reload|status>");
+            sender.sendMessage(Component.text("Usage: /" + label + " <reload|status>"));
             return true;
         }
         if (!sender.hasPermission("duskweaver.reload")) {
-            sender.sendMessage("You do not have permission to use this command.");
+            sender.sendMessage(Component.text("You do not have permission to use this command."));
             return true;
         }
-        if (configure()) sender.sendMessage("Duskweaver configuration reloaded.");
-        else sender.sendMessage("Configuration rejected. Existing settings remain active. Check console.");
+        if (configure()) sender.sendMessage(Component.text("Duskweaver configuration reloaded."));
+        else sender.sendMessage(Component.text("Configuration rejected. Existing settings remain active. Check console."));
         return true;
     }
 }
