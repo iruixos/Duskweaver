@@ -171,14 +171,13 @@ final class NightmareManager implements Listener {
     }
 
     void configure() {
-        var cfg = plugin.settings();
-        enabled = cfg.getBoolean("nightmares.enabled", true);
-        debug = cfg.getBoolean("nightmares.debug", false);
         settings = plugin.nightmareSettings();
-        chance = Math.max(0, Math.min(100, cfg.getDouble("nightmares.spawn-chance-percent", 5)));
-        cooldownMillis = Math.max(0L, cfg.getLong("nightmares.cooldown-minutes", 120)) * 60000L;
-        timeoutSeconds = Math.max(10, cfg.getInt("nightmares.encounter-timeout-seconds", 300));
-        countdownBossbarEnabled = cfg.getBoolean("nightmares.countdown-bossbar.enabled", true);
+        enabled = settings.enabled();
+        debug = settings.debug();
+        chance = settings.chance();
+        cooldownMillis = settings.cooldownMillis();
+        timeoutSeconds = settings.timeoutSeconds();
+        countdownBossbarEnabled = settings.visuals().countdown();
         for (var entry : encounters.entrySet()) {
             Encounter active = entry.getValue();
             if (!countdownBossbarEnabled && active.countdownBar != null) {
@@ -189,18 +188,18 @@ final class NightmareManager implements Listener {
                 if (viewer != null) active.countdownBar = createCountdownBar(viewer);
             }
         }
-        startDelaySeconds = Math.max(0, Math.min(30, cfg.getInt("nightmares.start-delay-seconds", 5)));
-        radius = Math.max(2, Math.min(24, cfg.getInt("nightmares.search-radius", 12)));
-        vertical = Math.max(1, Math.min(16, cfg.getInt("nightmares.vertical-search-range", 16)));
-        pathAttempts = Math.max(1, Math.min(100, cfg.getInt("nightmares.pathfinding.random-attempts", 20)));
-        pathNodeBudget = Math.max(128, Math.min(12000, cfg.getInt("nightmares.pathfinding.max-visited-nodes", 3000)));
-        normalBeds = cfg.getBoolean("nightmares.regular-beds", true);
-        strawBeds = cfg.getBoolean("nightmares.straw-beds", true);
-        beamEnabled = cfg.getBoolean("nightmares.visuals.beam.enabled", true);
-        spawnExplosionEnabled = cfg.getBoolean("nightmares.visuals.spawn-explosion.enabled", true);
-        outcomeBroadcastEnabled = cfg.getBoolean("nightmares.broadcasts.outcomes.enabled", true);
-        beamHeight = Math.max(2, Math.min(32, cfg.getInt("nightmares.visuals.beam.height-blocks", 12)));
-        beamIntervalTicks = Math.max(1, Math.min(40, cfg.getInt("nightmares.visuals.beam.interval-ticks", 5)));
+        startDelaySeconds = settings.delaySeconds();
+        radius = settings.search().radius();
+        vertical = settings.search().vertical();
+        pathAttempts = settings.search().attempts();
+        pathNodeBudget = settings.search().nodes();
+        normalBeds = settings.regularBeds();
+        strawBeds = settings.strawBeds();
+        beamEnabled = settings.visuals().beam();
+        spawnExplosionEnabled = settings.visuals().explosion();
+        outcomeBroadcastEnabled = settings.visuals().outcomes();
+        beamHeight = settings.visuals().height();
+        beamIntervalTicks = settings.visuals().interval();
         if (beamTask != null) beamTask.cancel();
         if (!beamEnabled) clearBeams();
         if (beamEnabled) beamTask = Bukkit.getScheduler().runTaskTimer(plugin, this::renderBeams,
@@ -209,6 +208,19 @@ final class NightmareManager implements Listener {
             for (UUID id : new ArrayList<>(pending.keySet())) cancelPending(id);
             for (UUID id : new ArrayList<>(encounters.keySet())) finish(id, true, Outcome.CANCELLED);
         }
+    }
+
+    void release(World world) {
+        for (var id : List.copyOf(pendingWorlds.keySet()))
+            if (world.equals(pendingWorlds.get(id))) cancelPending(id);
+        for (var id : List.copyOf(encounters.keySet()))
+            if (world.equals(encounters.get(id).world)) finish(id, true, Outcome.CANCELLED);
+    }
+
+    Component warning(World world) {
+        return DuskweaverPlugin.PREFIX.append(Component.text(affectedPlayer(world)
+                + " has been swallowed by the Nightmare! You must dispel the shadows tormenting them before the night can pass.",
+                NamedTextColor.LIGHT_PURPLE));
     }
 
     private boolean isBed(Block block) {

@@ -20,21 +20,23 @@ public final class AfkProviderTest {
         try (var server = mockStatic(Bukkit.class)) {
             server.when(Bukkit::getPluginManager).thenReturn(manager);
             AfkProvider provider = new AfkProvider();
-            assertNull(provider.isAfk(player));
+            assertFalse(provider.active());
             when(manager.getPlugin("VanillaPlusSuite")).thenReturn(suite);
             when(suite.isEnabled()).thenReturn(true);
             when(suite.isAfkDetectionEnabled()).thenReturn(true);
             when(suite.isAfk(player)).thenReturn(true, false);
+            assertTrue(provider.active());
             assertEquals(Boolean.TRUE, provider.isAfk(player));
             assertEquals(Boolean.FALSE, provider.isAfk(player));
+            verify(suite, times(1)).isAfkDetectionEnabled();
             when(suite.isAfkDetectionEnabled()).thenReturn(false);
-            assertNull(provider.isAfk(player));
+            assertFalse(provider.active());
             Plugin old = mock(Plugin.class);
             when(old.isEnabled()).thenReturn(true);
             when(manager.getPlugin("VanillaPlusSuite")).thenReturn(old);
-            assertNull(provider.isAfk(player));
+            assertFalse(provider.active());
             when(manager.getPlugin("VanillaPlusSuite")).thenReturn(null);
-            assertNull(provider.isAfk(player));
+            assertFalse(provider.active());
         }
     }
 }
