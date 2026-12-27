@@ -8,7 +8,6 @@ import org.joml.Vector3f;
 import org.joml.Quaternionf;
 import org.bukkit.attribute.Attribute;
 import org.bukkit.block.Block;
-import org.bukkit.block.data.Openable;
 import org.bukkit.enchantments.Enchantment;
 import org.bukkit.entity.*;
 import org.bukkit.event.EventHandler;
@@ -59,8 +58,7 @@ final class NightmareManager implements Listener {
     private long cooldownMillis;
     private int timeoutSeconds;
     private boolean countdownBossbarEnabled;
-    private int radius, vertical;
-    private int pathAttempts, pathNodeBudget;
+    private NightmareSearch search;
     private BukkitTask beamTask;
     private boolean beamEnabled;
     private boolean spawnExplosionEnabled;
@@ -189,10 +187,7 @@ final class NightmareManager implements Listener {
             }
         }
         startDelaySeconds = settings.delaySeconds();
-        radius = settings.search().radius();
-        vertical = settings.search().vertical();
-        pathAttempts = settings.search().attempts();
-        pathNodeBudget = settings.search().nodes();
+        search = new NightmareSearch(settings.search(), random);
         normalBeds = settings.regularBeds();
         strawBeds = settings.strawBeds();
         beamEnabled = settings.visuals().beam();
@@ -277,180 +272,23 @@ final class NightmareManager implements Listener {
                     || !player.getWorld().equals(originalWorld) || encounters.containsKey(id)
                     || hasActiveNightmare(originalWorld)
                     || System.currentTimeMillis() < cooldowns.until(id)
+                    || !originalWorld.isChunkLoaded(bed.getX() >> 4, bed.getZ() >> 4)
                     || !isBed(bed) || !player.isSleeping()
-                    || player.getLocation().distanceSquared(bed.getLocation()) > 16) {
+                    || !player.getBedLocation().getBlock().equals(bed)) {
                 trace("Pending Nightmare cancelled for " + player.getName());
                 return;
             }
-            Location safeSpawn = validateSpawn(spawn) ? spawn : findUnsafeSpawn(bed);
-            if (safeSpawn == null) {
+            if (findUnsafeSpawn(bed) == null) {
                 trace("Pending Nightmare has no safe spawn for " + player.getName());
                 return;
             }
-            begin(player, safeSpawn);
+            begin(player, bed.getLocation());
         }, startDelaySeconds * 20L + 1L);
         pending.put(id, task);
     }
 
-    /** Beta-inspired reachability: bounded flood fill from the bedside, then sample
-     * dark, spawnable cells reachable through corridors and OPEN doors. No NMS,
-     * chunk loading, entity spawning, or pathfinding tasks are performed here.
-     */
     private Location findUnsafeSpawn(Block bed) {
-        World world = bed.getWorld();
-        if (!nightmaresAllowed(world)) return null;
-        final int bx = bed.getX(), by = bed.getY(), bz = bed.getZ();
-        final int[][] directions = {{1,0},{-1,0},{0,1},{0,-1}};
-        ArrayDeque<Block> queue = new ArrayDeque<>();
-        Set<Long> visited = new HashSet<>();
-        // The bed occupies the target space; a monster needs to reach an adjacent tile.
-        for (int[] dir : directions) {
-            Block neighbor = loadedBlock(world, bx + dir[0], by, bz + dir[1]);
-            if (walkable(neighbor) && visited.add(positionKey(neighbor))) queue.add(neighbor);
-        }
-        if (queue.isEmpty()) {
-            trace("Bed has no accessible adjacent standing position");
-            return null;
-        }
-        List<Location> candidates = new ArrayList<>();
-        int examined = 0;
-        while (!queue.isEmpty() && examined < pathNodeBudget) {
-            Block current = queue.removeFirst();
-            examined++;
-            int dx = current.getX() - bx, dz = current.getZ() - bz;
-            if (dx * dx + dz * dz >= 9 && spawnableDark(current))
-                candidates.add(current.getLocation().add(0.5, 0, 0.5));
-            for (int[] dir : directions) {
-                int nx = current.getX() + dir[0], nz = current.getZ() + dir[1];
-                int rx = nx - bx, rz = nz - bz;
-                if (rx * rx + rz * rz > radius * radius) continue;
-                // A one-block rise or drop is traversable; larger jumps are not.
-                for (int dy : new int[]{0, 1, -1}) {
-                    int ny = current.getY() + dy;
-                    if (Math.abs(ny - by) > vertical) continue;
-                    Block next = loadedBlock(world, nx, ny, nz);
-                    if (!walkable(next)) continue;
-                    if (dy > 0 && !headClear(current.getRelative(0, 2, 0))) continue;
-                    if (dy < 0 && !headClear(next.getRelative(0, 2, 0))) continue;
-                    if (visited.add(positionKey(next))) queue.addLast(next);
-                    break;
-                }
-            }
-        }
-        if (candidates.isEmpty()) {
-            trace("No dark spawn reachable from bed; visited " + examined + " path nodes");
-            return null;
-        }
-        // Beta-like random selection, with a bounded fallback so a valid doorway
-        // isn't missed solely because twenty random samples chose other locations.
-        for (int attempt = 0; attempt < pathAttempts; attempt++) {
-            Location choice = candidates.get(random.nextInt(candidates.size()));
-            if (validateSpawn(choice)) {
-                trace("Unsafe bed: reachable dark spawn found; visited " + examined + " nodes");
-                return choice;
-            }
-        }
-        for (Location choice : candidates) if (validateSpawn(choice)) return choice;
-        trace("Reachable positions found but no valid Nightmare spawn");
-        return null;
-    }
-
-    private Block loadedBlock(World world, int x, int y, int z) {
-        if (y <= world.getMinHeight() || y + 2 >= world.getMaxHeight()
-                || !world.isChunkLoaded(x >> 4, z >> 4)) return null;
-        return world.getBlockAt(x, y, z);
-    }
-
-    private long positionKey(Block block) {
-        return ((long) (block.getX() & 0x3ffffff) << 38)
-                | ((long) (block.getZ() & 0x3ffffff) << 12)
-                | (block.getY() & 0xfff);
-    }
-
-    private boolean headClear(Block block) {
-        if (block == null || block.isLiquid()) return false;
-        if (block.getBlockData() instanceof Openable openable) return openable.isOpen();
-        return block.isPassable();
-    }
-
-    private boolean walkable(Block feet) {
-        if (feet == null || !headClear(feet) || !headClear(feet.getRelative(0, 1, 0))) return false;
-        Block ground = feet.getRelative(0, -1, 0);
-        return ground.getType().isSolid() && !ground.isPassable();
-    }
-
-    private boolean spawnableDark(Block feet) {
-        // Block light zero matches the most conservative modern hostile spawning
-        // condition; skylight is deliberately not used as a proxy for block light.
-        return walkable(feet) && feet.getLightFromBlocks() == 0;
-    }
-
-    private boolean validateSpawn(Location loc) {
-        if (loc == null || loc.getWorld() == null) return false;
-        Block feet = loc.getBlock();
-        return loc.getWorld().isChunkLoaded(feet.getX() >> 4, feet.getZ() >> 4)
-                && feet.isPassable() && feet.getRelative(0, 1, 0).isPassable()
-                && feet.getRelative(0, -1, 0).getType().isSolid()
-                && feet.getType() != Material.LAVA && feet.getType() != Material.WATER;
-    }
-
-    /** Encounter placement is independent of the dark, naturally spawnable eligibility cell.
-     * Prioritize close, collision-free locations even in illuminated rooms. Search only
-     * loaded chunks; never generate terrain. Two blocks of headroom suffice for zombies.
-     */
-    private Location findEncounterSpawn(Player player, EntityType type) {
-        Location anchor = player.getLocation();
-        World world = anchor.getWorld();
-        if (world == null) return null;
-        Block base = anchor.getBlock();
-        // Keep monsters out of the player's own block; favor a nearby standing tile.
-        // Larger monsters (spiders, ravagers, etc.) require a wider footprint.
-        for (int distance = 2; distance <= 6; distance++) {
-            List<int[]> offsets = new ArrayList<>();
-            for (int dx = -distance; dx <= distance; dx++) {
-                for (int dz = -distance; dz <= distance; dz++) {
-                    if (Math.max(Math.abs(dx), Math.abs(dz)) == distance)
-                        offsets.add(new int[]{dx, dz});
-                }
-            }
-            Collections.shuffle(offsets, random);
-            for (int[] offset : offsets) {
-                for (int dy : new int[]{0, -1, 1}) {
-                    Block feet = loadedBlock(world, base.getX() + offset[0], base.getY() + dy, base.getZ() + offset[1]);
-                    if (!canPlaceEncounterMob(feet, type)) continue;
-                    Location result = feet.getLocation().add(0.5, 0, 0.5);
-                    // Do not spawn on top of a roof: prefer the player's floor level.
-                    if (Math.abs(result.getY() - anchor.getY()) > 1.5) continue;
-                    return result;
-                }
-            }
-        }
-        return null;
-    }
-
-    private boolean canPlaceEncounterMob(Block feet, EntityType type) {
-        double width = type == EntityType.SPIDER ? 1.4 : type == EntityType.CAVE_SPIDER ? 0.7 : 0.65;
-        double height = type == EntityType.WITHER_SKELETON ? 2.4 : 1.95;
-        if (feet == null) return false;
-        World world = feet.getWorld();
-        double half = width / 2.0;
-        double cx = feet.getX() + 0.5, cz = feet.getZ() + 0.5;
-        int minX = (int) Math.floor(cx - half), maxX = (int) Math.floor(cx + half);
-        int minZ = (int) Math.floor(cz - half), maxZ = (int) Math.floor(cz + half);
-        int headBlocks = (int) Math.ceil(height);
-        for (int x = minX; x <= maxX; x++) {
-            for (int z = minZ; z <= maxZ; z++) {
-                Block column = loadedBlock(world, x, feet.getY(), z);
-                if (column == null) return false;
-                Block floor = column.getRelative(0, -1, 0);
-                if (!floor.getType().isSolid() || floor.isPassable()) return false;
-                for (int y = 0; y < headBlocks; y++) {
-                    Block space = loadedBlock(world, x, feet.getY() + y, z);
-                    if (space == null || !headClear(space)) return false;
-                }
-            }
-        }
-        return true;
+        return search.firstDark(bed);
     }
 
     private void begin(Player player, Location spawn) {
@@ -465,8 +303,7 @@ final class NightmareManager implements Listener {
         EntityType type = null;
         Location spawn = null;
         for (EntityType choice : choices) {
-            spawn = findEncounterSpawn(player, choice);
-            if (spawn == null && fallback != null && canPlaceEncounterMob(fallback.getBlock(), choice)) spawn = fallback;
+            spawn = search.placement(player, choice, fallback, tier == 1);
             if (spawn != null) { type = choice; break; }
         }
         if (spawn == null) {
