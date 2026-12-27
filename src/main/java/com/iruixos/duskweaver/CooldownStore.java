@@ -1,23 +1,33 @@
 package com.iruixos.duskweaver;
 
+import org.bukkit.configuration.InvalidConfigurationException;
+import org.bukkit.configuration.file.YamlConfiguration;
+
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.*;
-import java.util.*;
-import java.util.concurrent.*;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.Objects;
+import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.logging.Logger;
-import org.bukkit.configuration.InvalidConfigurationException;
-import org.bukkit.configuration.file.YamlConfiguration;
 
-final class CooldownStore {
+/** One forced append per encounter. YAML compaction never touches a live Bukkit object. */
+final class CooldownStore implements AutoCloseable {
     private final Path path;
     private final Path journal;
     private final Logger log;
     private final Map<UUID, Long> deadlines = new HashMap<>();
-    private final ExecutorService writer = Executors.newSingleThreadExecutor(r -> new Thread(r, "Duskweaver-cooldowns"));
-    private boolean usable, dirty, scheduled;
+    private final ExecutorService writer = Executors.newSingleThreadExecutor(
+            r -> new Thread(r, "Duskweaver-cooldowns"));
+    private boolean usable, dirty, scheduled, closed;
     private long revision;
 
     CooldownStore(Path path, Logger log) {
@@ -25,51 +35,82 @@ final class CooldownStore {
         this.log = log;
         journal = path.resolveSibling("nightmare-progress.journal");
         try {
-            if (!Files.notExists(path)) {
-                var yaml = new YamlConfiguration();
-                yaml.load(path.toFile());
-                var players = yaml.getConfigurationSection("players");
-                if (!yaml.getKeys(false).isEmpty() && players == null)
-                    throw new IOException("Missing players section");
-                if (players != null) for (String key : players.getKeys(false)) {
-                    if (!players.isConfigurationSection(key)) throw new IOException("Invalid player row " + key);
-                    Object value = players.get(key + ".cooldown-until");
-                    if (value != null && !(value instanceof Long || value instanceof Integer))
-                        throw new IOException("Invalid cooldown timestamp for " + key);
-                    UUID id = UUID.fromString(key);
-                    if (value != null) deadlines.put(id, ((Number) value).longValue());
-                    dirty |= players.contains(key + ".stage") || value == null;
-                }
-            }
-            if (!Files.notExists(journal)) {
-                for (String line : Files.readAllLines(journal, StandardCharsets.US_ASCII)) {
-                    String[] row = line.split(" ", -1);
-                    if (row.length != 2) throw new IOException("Invalid cooldown journal row");
-                    deadlines.put(UUID.fromString(row[0]), Long.parseLong(row[1]));
-                }
-                dirty = true;
-            }
-            dirty |= deadlines.values().removeIf(until -> until <= System.currentTimeMillis());
+            if (!Files.notExists(path)) loadSnapshot();
+            if (!Files.notExists(journal)) replayJournal();
+            prune();
             usable = true;
         } catch (IOException | InvalidConfigurationException | IllegalArgumentException ex) {
-            log.severe("Nightmares paused. Preserve and repair " + path.getFileName() + " and its journal, then restart: " + ex.getMessage());
+            log.severe("Nightmares paused. Preserve and repair " + path.getFileName()
+                    + " and its journal, then restart: " + ex.getMessage());
         }
     }
 
-    synchronized boolean usable() { return usable; }
-    synchronized long until(UUID id) { return deadlines.getOrDefault(id, 0L); }
+    private void loadSnapshot() throws IOException, InvalidConfigurationException {
+        var yaml = new YamlConfiguration();
+        yaml.load(path.toFile());
+        if (yaml.getKeys(false).isEmpty()) return;
+        var players = yaml.getConfigurationSection("players");
+        if (players == null) throw new IOException("Missing players section");
+        for (String key : players.getKeys(false)) {
+            UUID id = AtomicYaml.parseId(key);
+            var row = players.getConfigurationSection(key);
+            if (row == null) throw new IOException("Invalid player row " + key);
+            Object value = row.get("cooldown-until");
+            if (row.contains("stage")) {
+                if (!row.isInt("stage") || row.getInt("stage") < 0 || row.getInt("stage") > 3)
+                    throw new IOException("Invalid legacy stage for " + key);
+                dirty = true;
+                if (value == null) continue; // Legacy stage-only row.
+            }
+            if (!(value instanceof Long || value instanceof Integer) || ((Number) value).longValue() < 0)
+                throw new IOException("Invalid cooldown timestamp for " + key);
+            if (deadlines.put(id, ((Number) value).longValue()) != null)
+                throw new IOException("Duplicate player " + key);
+        }
+    }
+
+    private void replayJournal() throws IOException {
+        // The newline is the commit marker. A torn timestamp can otherwise look like an expired deadline.
+        String contents = Files.readString(journal, StandardCharsets.US_ASCII);
+        if (!contents.isEmpty() && !contents.endsWith("\n")) throw new IOException("Incomplete cooldown journal row");
+        var rows = contents.lines().iterator();
+        while (rows.hasNext()) {
+            String line = rows.next();
+            int split = line.indexOf(' ');
+            if (split != 36 || line.length() <= split + 1 || !Character.isDigit(line.charAt(split + 1)))
+                throw new IOException("Invalid cooldown journal row");
+            UUID id = AtomicYaml.parseId(line.substring(0, split));
+            deadlines.put(id, Long.parseLong(line, split + 1, line.length(), 10));
+        }
+        dirty = true;
+    }
+
+    private void prune() {
+        long now = System.currentTimeMillis();
+        dirty |= deadlines.values().removeIf(deadline -> deadline <= now);
+    }
+
+    synchronized boolean usable() { return usable && !closed; }
+
+    synchronized long until(UUID id) {
+        long deadline = deadlines.getOrDefault(id, 0L);
+        return deadline > System.currentTimeMillis() ? deadline : 0L;
+    }
+
     synchronized void record(UUID id, long until) throws IOException {
-        if (!usable) throw new IOException("Cooldown persistence unavailable");
-        try (FileChannel channel = FileChannel.open(journal, StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.APPEND)) {
+        if (!usable()) throw new IOException("Cooldown persistence unavailable");
+        Objects.requireNonNull(id);
+        if (until < 0) throw new IllegalArgumentException("Negative cooldown deadline");
+        try (FileChannel channel = FileChannel.open(journal, StandardOpenOption.CREATE,
+                StandardOpenOption.WRITE, StandardOpenOption.APPEND)) {
             ByteBuffer bytes = StandardCharsets.US_ASCII.encode(id + " " + until + "\n");
             while (bytes.hasRemaining()) channel.write(bytes);
             channel.force(true);
         } catch (IOException ex) {
-            usable = false; // A partial append must be preserved for recovery.
+            usable = false; // Preserve a partial append for recovery.
             throw ex;
         }
         deadlines.put(id, until);
-        deadlines.values().removeIf(deadline -> deadline <= System.currentTimeMillis());
         dirty = true;
         revision++;
         if (!scheduled) {
@@ -83,8 +124,12 @@ final class CooldownStore {
             Map<UUID, Long> snapshot;
             long version;
             synchronized (this) {
-                if (!dirty || !usable) { scheduled = false; return; }
-                snapshot = Map.copyOf(deadlines);
+                if (!dirty || !usable) {
+                    scheduled = false;
+                    return;
+                }
+                prune();
+                snapshot = new HashMap<>(deadlines);
                 version = revision;
             }
             try {
@@ -93,31 +138,33 @@ final class CooldownStore {
                 AtomicYaml.save(path, yaml);
                 synchronized (this) {
                     if (revision == version) {
-                        dirty = false;
                         if (usable) Files.deleteIfExists(journal);
+                        dirty = false;
                         scheduled = false;
                         return;
                     }
                 }
             } catch (IOException | RuntimeException ex) {
-                log.severe("Could not compact cooldowns; recovery journal retained: " + ex.getMessage());
+                log.severe("Could not compact cooldowns. Recovery journal retained: " + ex.getMessage());
                 synchronized (this) { scheduled = false; }
                 return;
             }
         }
     }
 
-    void close() {
+    @Override
+    public void close() {
         synchronized (this) {
-            if (usable) dirty |= deadlines.values().removeIf(until -> until <= System.currentTimeMillis());
-            if (usable && dirty) {
-                dirty = true;
-                writer.execute(this::writeUpdates);
-            }
+            if (closed) return;
+            closed = true;
+            if (usable) prune();
+            if (usable && dirty) writer.execute(this::writeUpdates);
             writer.shutdown();
         }
         try {
             if (!writer.awaitTermination(30, TimeUnit.SECONDS)) log.warning("Cooldown writer is still draining");
-        } catch (InterruptedException ex) { Thread.currentThread().interrupt(); }
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+        }
     }
 }

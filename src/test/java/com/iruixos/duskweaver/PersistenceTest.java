@@ -1,6 +1,8 @@
 package com.iruixos.duskweaver;
 
-import java.nio.file.*;
+import org.bukkit.configuration.InvalidConfigurationException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.UUID;
 import java.util.logging.Logger;
 import org.junit.Rule;
@@ -83,5 +85,60 @@ public final class PersistenceTest {
         assertEquals(new RuleJournal.Baseline(true, 75), restarted.remember(world, false, 75));
         var resumed = new RuleJournal(file);
         assertEquals(new RuleJournal.Baseline(true, 75), resumed.remember(world, false, 101));
+    }
+
+    @Test public void rejectsTornOrNoncanonicalDeadlinesWithoutReplacingEitherFile() throws Exception {
+        UUID id = UUID.randomUUID();
+        Path snapshot = path("nightmare-progress.yml"), journal = path("nightmare-progress.journal");
+        String original = "players:\n  " + id + ":\n    cooldown-until: 3000000000000\n";
+        Files.writeString(snapshot, original);
+        for (String suffix : new String[]{id + " 30", id + " -1\n", "1-1-1-1-1 3000000000000\n",
+                id + " +3000000000000\n", id + " 9223372036854775808\n"}) {
+            String data = id + " 4000000000000\n" + suffix;
+            Files.writeString(journal, data);
+            try (var store = new CooldownStore(snapshot, log)) {
+                assertFalse(suffix, store.usable());
+            }
+            assertEquals(data, Files.readString(journal));
+            assertEquals(original, Files.readString(snapshot));
+        }
+    }
+
+    @Test public void ambiguousSnapshotRowsCannotSilentlyLoseACooldown() throws Exception {
+        Path snapshot = path("nightmare-progress.yml");
+        for (String row : new String[]{"{}", "{cooldown: 3000000000000}", "{cooldown-until: -1}",
+                "{stage: invalid}", "{cooldown-until: 3000000000000.5}"}) {
+            String original = "players:\n  " + UUID.randomUUID() + ": " + row + "\n";
+            Files.writeString(snapshot, original);
+            try (var store = new CooldownStore(snapshot, log)) {
+                assertFalse(row, store.usable());
+            }
+            assertEquals(original, Files.readString(snapshot));
+        }
+    }
+
+    @Test public void zeroCooldownExpiresAndClosedWriterRejectsFurtherStarts() throws Exception {
+        Path snapshot = path("nightmare-progress.yml");
+        var store = new CooldownStore(snapshot, log);
+        UUID player = UUID.randomUUID();
+        store.record(player, System.currentTimeMillis());
+        assertEquals(0, store.until(player));
+        store.close();
+        store.close();
+        assertFalse(store.usable());
+        assertThrows(java.io.IOException.class, () -> store.record(player, Long.MAX_VALUE));
+        assertFalse(Files.readString(snapshot).contains(player.toString()));
+        assertFalse(Files.exists(path("nightmare-progress.journal")));
+    }
+
+    @Test public void recoveryMarkerRequiresAnExactIntegerAndAFullWorldId() throws Exception {
+        Path file = path("world-rule-recovery.yml");
+        for (String id : new String[]{"0-1-0-1-0", UUID.randomUUID().toString()}) {
+            String data = id + ":\n  daylight: true\n  sleeping: 21\n  applied-daylight: false\n  applied-sleeping: "
+                    + (id.length() == 36 ? "101.5" : "101") + "\n";
+            Files.writeString(file, data);
+            assertThrows(InvalidConfigurationException.class, () -> new RuleJournal(file));
+            assertEquals(data, Files.readString(file));
+        }
     }
 }
