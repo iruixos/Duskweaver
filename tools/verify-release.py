@@ -136,6 +136,6 @@ def verify(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tag", help="proposed release tag, e.g. release-1.5.0")
+    parser.add_argument("--tag", help="proposed release tag, e.g. release-1.5.1")
     parser.add_argument("--build", action="store_true", help="build from the exact Git source ZIP in target/")
     verify(parser.parse_args())

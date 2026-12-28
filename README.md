@@ -21,16 +21,18 @@
 
 Set the length of day and night, choose how many players need to sleep and let a daytime nap clear a thunderstorm. On Normal and Hard, a dark path to an unsafe bed can wake the sleeper into a three-wave Nightmare.
 
-**Duskweaver 1.5.0** runs on **Paper 26.4.1** with **Java 25**. Tested on build 88 beta. Players can use a vanilla **Minecraft Java Edition 26.4.1** client.
+**Duskweaver 1.5.1** runs on **Paper 26.4.1** with **Java 25**. Tested on build 88 beta. Players can use a vanilla **Minecraft Java Edition 26.4.1** client.
 
-[Published downloads](https://github.com/iruixos/Duskweaver/releases) · [Installation](#installation-and-updating) · [Sleep settings](#time-and-sleep) · [Nightmares](#nightmares) · [Commands](#commands) · [Release notes](RELEASE-NOTES-1.5.0.md)
+[Published downloads](https://github.com/iruixos/Duskweaver/releases) · [Installation](#installation-and-updating) · [Sleep settings](#time-and-sleep) · [Nightmares](#nightmares) · [Commands](#commands) · [Release notes](RELEASE-NOTES-1.5.1.md)
 
 <img src="assets/section-divider.svg" alt="" width="100%" />
 
 ## Installation and updating
 
+This release includes a detached Ed25519 signature. For a manual install, keep `Duskweaver-1.5.1.jar.sig` beside `Duskweaver-1.5.1.jar` in `plugins/` for VanillaPlusSuite’s verified plugin list. [iruixos Courier](https://github.com/iruixos/Courier) verifies and retains the signature when it stages an update.
+
 1. Stop Paper. Back up the worlds, player data, previous JAR and the entire `plugins/Duskweaver/` folder together.
-2. Put one copy of `Duskweaver-1.5.0.jar` in `plugins/`. Remove the previous Duskweaver JAR from that directory.
+2. Put one copy of `Duskweaver-1.5.1.jar` in `plugins/`. Remove the previous Duskweaver JAR from that directory.
 3. Start Paper and check the Duskweaver banner for the plugin and server versions. Run `/dw status` in the console to see every managed world.
 4. Compare your settings with the [commented defaults](src/main/resources/config.yml). Use exact world names and run `/dw reload` after editing. Restart the server when changing JARs.
 
@@ -133,10 +135,10 @@ python3 tools/verify-release.py
 For a release build, run the following with Python 3.10 or newer from a clean `main` checkout.
 
 ```bash
-python3 tools/verify-release.py --build --tag release-1.5.0
+python3 tools/verify-release.py --build --tag release-1.5.1
 ```
 
-The verifier exports the current commit, builds and tests the export, and checks the packaged descriptor, resources, license and Java classes. It writes `target/Duskweaver-1.5.0.jar` and `target/Duskweaver-1.5.0-source.zip` and prints both SHA-256 checksums. It leaves tags and remotes unchanged.
+The verifier exports the current commit, builds and tests the export, and checks the packaged descriptor, resources, license and Java classes. It writes `target/Duskweaver-1.5.1.jar` and `target/Duskweaver-1.5.1-source.zip` and prints both SHA-256 checksums. It leaves tags and remotes unchanged.
 
 <img src="assets/section-divider.svg" alt="" width="100%" />
 
