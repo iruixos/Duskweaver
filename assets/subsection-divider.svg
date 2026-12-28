@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="24" viewBox="0 0 1600 24">
+  <title>Duskweaver — twilight star</title>
+  <defs>
+    <linearGradient id="dusk">
+      <stop stop-color="#f29735" stop-opacity="0"/>
+      <stop offset=".45" stop-color="#f29536"/>
+      <stop offset=".55" stop-color="#ab62ee"/>
+      <stop offset="1" stop-color="#8556dd" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#dusk)" d="M0 12 694 10Q728 10 743 16T778 11V15Q763 26 742 19T694 14ZM1600 12 906 14Q872 14 857 8T822 13V9Q837-2 858 5T906 10Z"/>
+  <path fill="none" stroke="url(#dusk)" stroke-width="2" d="M450 12H700Q731 12 745 6T778 12M1150 12H900Q869 12 855 18T822 12"/>
+  <path fill="#e68b32" d="M797 0H803V6H806V9H812V15H806V18H803V24H797V18H794V15H788V9H794V6H797Z"/>
+  <path fill="#ffe7a4" d="M797 9H803V15H797Z"/>
+</svg>

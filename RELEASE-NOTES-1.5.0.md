@@ -1,5 +1,7 @@
 # Duskweaver 1.5.0
 
+![Duskweaver 1.5.0 Release](https://raw.githubusercontent.com/iruixos/Duskweaver/3a64119926f98156b4c0f7cec644d1d9beb44ab8/assets/releases/duskweaver-1.5.0.png)
+
 Duskweaver 1.5.0 brings the main release to **Minecraft Java Edition 26.4.1**, **Paper 26.4.1** and **Java 25**. The build uses Paper API `26.4.1.build.88-beta`. The startup banner reads the running server's version and build number.
 
 ## Time, sleep and recovery
