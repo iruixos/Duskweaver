@@ -247,11 +247,9 @@ public final class DuskweaverPlugin extends JavaPlugin implements Listener {
         if (blocked) {
             cancelCountdown(clock, players);
             if (now - clock.lastNightmareWarning >= 10000L && nightmares.hasStartedNightmare(world)) {
-                Component message = null;
                 for (Player player : players) {
                     if (!player.isSleeping()) continue;
-                    if (message == null) message = nightmares.warning(world);
-                    player.sendMessage(message);
+                    player.sendMessage(nightmares.warning(world, player));
                     clock.lastNightmareWarning = now;
                 }
             }

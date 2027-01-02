@@ -6,11 +6,11 @@
 
     <groupId>com.iruixos</groupId>
     <artifactId>Duskweaver</artifactId>
-    <version>1.5.1</version>
+    <version>1.5.2</version>
     <packaging>jar</packaging>
 
     <properties>
-        <project.build.outputTimestamp>2026-12-28T06:10:00Z</project.build.outputTimestamp>
+        <project.build.outputTimestamp>2027-01-02T00:38:00Z</project.build.outputTimestamp>
         <paper.version>26.4.1.build.88-beta</paper.version>
         <mockito.version>5.20.0</mockito.version>
         <maven.compiler.release>25</maven.compiler.release>

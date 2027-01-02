@@ -94,6 +94,15 @@ final class NightmareWave {
         return item;
     }
 
+    // A broadcast has one component for every recipient. Re-check visibility
+    // for each announcement because a player can vanish during a fight.
+    static String publicName(Player owner) {
+        for (Player viewer : Bukkit.getOnlinePlayers()) {
+            if (viewer != owner && !viewer.canSee(owner)) return "A player";
+        }
+        return owner.getName();
+    }
+
     static Component warning(String name) {
         return PREFIX.append(Component.text(name + " has been swallowed by the Nightmare! "
                 + "You must dispel the shadows tormenting them before the night can pass.", NamedTextColor.LIGHT_PURPLE));
@@ -106,7 +115,7 @@ final class NightmareWave {
             fight.world.playSound(at, Sound.ENTITY_GENERIC_EXPLODE, 0.8f, 1.0f);
         }
         Player player = fight.player;
-        if (fight.tier == 1) Bukkit.broadcast(warning(player.getName()));
+        if (fight.tier == 1) Bukkit.broadcast(warning(publicName(player)));
         player.sendMessage(PREFIX.append(Component.text(fight.tier == 1 ? "The Nightmare has begun..."
                 : "The Nightmare deepens...", NamedTextColor.DARK_PURPLE)));
         String omen = switch (fight.tier) {

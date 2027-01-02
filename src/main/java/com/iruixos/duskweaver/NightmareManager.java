@@ -56,6 +56,7 @@ final class NightmareManager implements Listener {
     private final NightmareWave wave;
     private final Map<UUID, NightmareEncounter> byWorld = new HashMap<>();
     private final Map<UUID, NightmareEncounter> byOwner = new HashMap<>();
+    private final Map<UUID, Long> lastOmen = new HashMap<>();
     private NightmareEncounter[] fights = new NightmareEncounter[0];
     private NightmareSettings settings;
     private NightmareSearch search;
@@ -119,9 +120,10 @@ final class NightmareManager implements Listener {
         return fight != null && fight.started();
     }
 
-    Component warning(World world) {
+    Component warning(World world, Player viewer) {
         var fight = byWorld.get(world.getUID());
-        return NightmareWave.warning(fight != null && fight.started() ? fight.player.getName() : "A player");
+        return NightmareWave.warning(fight != null && fight.started() && viewer.canSee(fight.player)
+                ? fight.player.getName() : "A player");
     }
 
     String status(World world, Player viewer) {
@@ -149,7 +151,7 @@ final class NightmareManager implements Listener {
     public void blockCompetingSleep(PlayerBedEnterEvent event) {
         World world = event.getPlayer().getWorld();
         if (!hasActiveNightmare(world)) return;
-        if (hasStartedNightmare(world)) event.getPlayer().sendMessage(warning(world));
+        if (hasStartedNightmare(world)) event.getPlayer().sendMessage(warning(world, event.getPlayer()));
         event.setCancelled(true);
     }
 
@@ -198,10 +200,21 @@ final class NightmareManager implements Listener {
             return;
         }
         trace("Pending Nightmare for " + fight.player.getName());
-        Bukkit.broadcast(PREFIX.append(Component.text("Something doesn't seem quite right this evening...", NamedTextColor.RED)));
+        // Leaving bed before the first wave spends no cooldown. Coalesce repeated
+        // server-wide omens without changing the chance, sleep lock or rewards.
+        if (announceOmen(lastOmen, fight.world.getUID(), System.nanoTime())) {
+            Bukkit.broadcast(PREFIX.append(Component.text("Something doesn't seem quite right this evening...", NamedTextColor.RED)));
+        }
         if (!current(fight)) return;
         if (settings.delaySeconds() == 0) begin(fight);
         else fight.waiting = Bukkit.getScheduler().runTaskLater(plugin, () -> begin(fight), settings.delaySeconds() * 20L);
+    }
+
+    static boolean announceOmen(Map<UUID, Long> lastOmen, UUID world, long now) {
+        Long previous = lastOmen.get(world);
+        if (previous != null && now - previous < java.util.concurrent.TimeUnit.SECONDS.toNanos(10)) return false;
+        lastOmen.put(world, now);
+        return true;
     }
 
     private void begin(NightmareEncounter fight) {
@@ -459,6 +472,7 @@ final class NightmareManager implements Listener {
     }
 
     void release(World world) {
+        lastOmen.remove(world.getUID());
         var fight = byWorld.get(world.getUID());
         if (fight != null) finish(fight, Outcome.CANCELLED);
     }
@@ -471,7 +485,7 @@ final class NightmareManager implements Listener {
         fight.cleanup();
         trace("Finished Nightmare for " + fight.id + ": " + outcome);
         if (settings.visuals().outcomes() && (outcome == Outcome.VICTORY || outcome == Outcome.DEFEAT)) {
-            String name = fight.player.getName();
+            String name = NightmareWave.publicName(fight.player);
             String message = outcome == Outcome.VICTORY
                     ? name + " has conquered the Nightmare and escaped the shadows!"
                     : name + " has succumbed to the Nightmare. The shadows claim another victim...";
